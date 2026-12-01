@@ -112,3 +112,20 @@ next time.
   hosts: the controller's cloud connector user holds it, and `run.sh` uses it to log in.
 
 None has been run against real controllers/hosts yet.
+
+## Progress and log in the diagnostics repo
+
+The VM is deleted when it succeeds and is not reachable from outside while it runs, so `run.sh` reports to the same private
+repo as the vApp gateways. Set three values in the CR's `ansible.shared` (without `diagnostics_repo` nothing happens):
+
+    diagnostics_repo: git@github.com:<org>/<repo>.git
+    diagnostics_ssh_key: |      # deploy key with write access
+    diagnostics_log_key: "..."  # passphrase that encrypts the log (without it only the status is pushed)
+
+`run.sh` keeps `/var/lib/avi-playbooks/status.json` (state running/failed/done, phase `<site>/<playbook>`), installs
+`/etc/cron.d/avi-diag` and calls `diag-upload.sh` at the start and end of each playbook and, before the VM is tagged for
+deletion, a last time. `diag-upload.sh` force-pushes one commit to branch `instance/<vApp uuid>` (the uuid comes from VCD,
+with the login of `/etc/avi-ansible/vcd.json`): `status.json` and `vcf_bootstrap.log.gz.enc` (this VM's
+`/var/log/avi-playbooks.log`, gzip + AES-256, the gws' file name so the same tool reads it). If port 22 does not get out it retries
+through `ssh.github.com:443`. Read it from the operator host: `scripts/vapp-diagnostics-ctl.sh list|status|log <uuid>`.
+Its own log: `/var/log/avi-diag-upload.log`.

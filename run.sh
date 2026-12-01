@@ -44,6 +44,37 @@ log() { echo "$(date '+%F %T') avi-playbooks: $*"; }
 
 [ -r "${VARS_FILE}" ] || { log "cannot read ${VARS_FILE}"; exit 1; }
 
+# Progress for the diagnostics repo (diag-upload.sh): STATUS_FILE says where this run is; diag_kick pushes it now.
+# Only when the CR's ansible.shared has diagnostics_repo (see diag-upload.sh); without it all of this is a no-op.
+STATUS_FILE="${STATE_DIR}/status.json"
+: "${DIAG_LOG:=/var/log/avi-diag-upload.log}"
+DIAG_ON="$(python3 -c 'import json,sys; print("1" if json.load(open(sys.argv[1])).get("shared", {}).get("diagnostics_repo") else "")' "${VARS_FILE}" 2>/dev/null)"
+# status_set <state: running|failed|done> <phase> [exit code]
+status_set() {
+  [ -n "${DIAG_ON}" ] || return 0
+  python3 - "${STATUS_FILE}" "$1" "$2" "${3:-0}" "${SITES:-}" "${PLAYBOOKS:-}" <<'PY'
+import json, os, sys, time
+path, state, phase, code, sites, playbooks = sys.argv[1:7]
+try:
+    d = json.load(open(path))
+except Exception:
+    d = {}
+now = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+d.setdefault("started_at", now)
+d.update({"state": state, "phase": phase, "phase_exit_code": int(code), "last_updated": now, "sites": sites.split(), "playbooks": playbooks.split()})
+json.dump(d, open(path + ".tmp", "w"), indent=2)
+os.replace(path + ".tmp", path)
+PY
+}
+# diag_kick [wait]: push now (in the background; with "wait" in the foreground, after any upload already running)
+diag_kick() {
+  [ -n "${DIAG_ON}" ] && [ -r "${HERE}/diag-upload.sh" ] || return 0
+  if [ "${1:-}" = "wait" ]; then timeout 300 bash "${HERE}/diag-upload.sh" --force --wait >> ${DIAG_LOG} 2>&1 || true
+  else ( setsid nohup bash "${HERE}/diag-upload.sh" --force >> ${DIAG_LOG} 2>&1 < /dev/null & ); fi
+}
+# cron: look every 5 minutes (the script decides whether anything changed), so a stuck wait still shows up
+[ -n "${DIAG_ON}" ] && [ -w /etc/cron.d ] && echo "*/5 * * * * root /bin/bash ${HERE}/diag-upload.sh >> ${DIAG_LOG} 2>&1" > /etc/cron.d/avi-diag
+
 # playbook_needs <playbook>: the words after "# needs:" in the playbook (default: controller)
 playbook_needs() {
   local needs
@@ -190,6 +221,7 @@ SITES="$(json_get '" ".join(d["sites"])')" || { log "bad vars file ${VARS_FILE}"
 PLAYBOOKS="${AVI_PLAYBOOKS:-$(json_get '" ".join(d.get("playbooks") or ["base.yaml"])')}"
 failed=0
 log "started: sites=[${SITES}] playbooks=[${PLAYBOOKS}]"
+status_set running starting; diag_kick
 for site in ${SITES}; do
   extra="$(mktemp "${STATE_DIR}/vars.XXXXXX")"
   inventory="$(mktemp --suffix=.json "${STATE_DIR}/inventory.XXXXXX")"   # the .json extension is required: without it Ansible falls back to the ini plugin and silently sees no hosts
@@ -206,23 +238,33 @@ for site in ${SITES}; do
     needs="$(playbook_needs "${playbook}")"
     if [[ " ${needs} " == *" controller "* ]] && [ "${controller_ready_flag}" = "0" ]; then
       if [ -z "${controller}" ]; then log "${site}: ${playbook} needs a controller but there is no address (no mgmt-ip on its VM and no controller var)"; failed=$((failed + 1)); break; fi
-      if ! wait_ready "${site}" "${controller}"; then log "${site}: ${playbook} FAILED (controller not ready)"; failed=$((failed + 1)); break; fi
+      status_set running "${site}/waiting-controller"
+      if ! wait_ready "${site}" "${controller}"; then log "${site}: ${playbook} FAILED (controller not ready)"; status_set failed "${site}/${playbook}: controller not ready" 1; failed=$((failed + 1)); break; fi
       controller_ready_flag=1
     fi
     if [[ " ${needs} " == *" hosts "* ]] && [ "${hosts_ready_flag}" = "0" ]; then
-      if ! wait_hosts "${site}"; then log "${site}: ${playbook} FAILED (hosts not reachable)"; failed=$((failed + 1)); break; fi
-      if ! check_inventory "${site}" "${inventory}"; then log "${site}: ${playbook} FAILED (inventory)"; failed=$((failed + 1)); break; fi
+      status_set running "${site}/waiting-hosts"
+      if ! wait_hosts "${site}"; then log "${site}: ${playbook} FAILED (hosts not reachable)"; status_set failed "${site}/${playbook}: hosts not reachable" 1; failed=$((failed + 1)); break; fi
+      if ! check_inventory "${site}" "${inventory}"; then log "${site}: ${playbook} FAILED (inventory)"; status_set failed "${site}/${playbook}: inventory" 1; failed=$((failed + 1)); break; fi
       hosts_ready_flag=1
     fi
     log "${site}: running ${playbook} (needs: ${needs})"
+    status_set running "${site}/${playbook}"; diag_kick
     if (cd "${HERE}/ansible" && ansible-playbook -i "${inventory}" -e "@${extra}" "${playbook}"); then
       touch "${marker}"; log "${site}: ${playbook} OK"
     else
-      log "${site}: ${playbook} FAILED"; failed=$((failed + 1)); break
+      log "${site}: ${playbook} FAILED"; status_set failed "${site}/${playbook}" 1; diag_kick; failed=$((failed + 1)); break
     fi
   done
   cleanup
 done
 log "finished, ${failed} failure(s)"
-if [ "${failed}" -eq 0 ]; then tag_vm_done || failed=$((failed + 1)); fi
+if [ "${failed}" -eq 0 ]; then
+  status_set done finished 0
+  diag_kick wait      # the VM is deleted right after the tag: push the final state and log first
+  tag_vm_done || { failed=$((failed + 1)); status_set failed "tagging the VM failed" 1; diag_kick wait; }
+else
+  grep -q '"state": "failed"' "${STATUS_FILE}" 2>/dev/null || status_set failed "finished with ${failed} failure(s)" 1   # keep the phase that failed
+  diag_kick wait
+fi
 [ "${failed}" -eq 0 ]
