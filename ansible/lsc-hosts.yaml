@@ -24,7 +24,11 @@
 
   tasks:
     # The controller serves an install script for the host (documented as
-    # `curl -ks https://<controller>/api/linux_host_install?username=<user> | sudo bash`). It embeds the
+    # `curl -ks https://<controller>/api/linux_host_install?username=<user> | sudo bash`). From 32.1.4 the
+    # endpoint requires authentication (AV-276342). HTTP basic authentication is OFF by default on a controller
+    # (portal_configuration.allow_basic_authentication), so the call logs in the way the Ansible modules do: POST /login
+    # with the admin account, then the session cookie. The login goes to curl through its config on stdin and to
+    # the task through the environment, so it is never on a command line (ps); older versions ignore the cookie. It embeds the
     # connector user's public key, so base.yaml must have stored one. Strict on purpose: an HTTP error (-f)
     # or an answer that is not a script stops the task and writes no marker - before, an error page was
     # piped to bash and the marker was written anyway. The marker file keeps a re-run from running the
@@ -33,13 +37,21 @@
     - name: Run the controller's linux host install script
       ansible.builtin.shell: |
         set -eo pipefail
-        script="$(curl -ksSf "https://{{ controller }}:443/api/linux_host_install?username={{ lsc_user }}")"
+        esc() { sed 's/\\/\\\\/g; s/"/\\"/g'; }
+        jar="$(mktemp)"; trap 'rm -f "${jar}"' EXIT
+        printf 'data-urlencode = "username=%s"\ndata-urlencode = "password=%s"\n' "$(printf '%s' "${AVI_USER}" | esc)" "$(printf '%s' "${AVI_PASS}" | esc)" |
+          curl -K - -ksSf -o /dev/null -c "${jar}" -H "X-Avi-Version: {{ avi_version }}" "https://{{ controller }}:443/login"
+        script="$(curl -ksSf -b "${jar}" -H "X-Avi-Version: {{ avi_version }}" \
+          "https://{{ controller }}:443/api/linux_host_install?username={{ lsc_user }}")"
         case "${script}" in
           "#!"*) ;;
           *) echo "linux_host_install did not return a script: ${script:0:200}" >&2; exit 1 ;;
         esac
         printf '%s\n' "${script}" | bash
         touch /var/lib/avi-linux-host-install.ok
+      environment:
+        AVI_USER: "{{ avi_username }}"
+        AVI_PASS: "{{ avi_password }}"
       args:
         executable: /bin/bash
         creates: /var/lib/avi-linux-host-install.ok
