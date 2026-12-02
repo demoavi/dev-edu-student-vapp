@@ -69,6 +69,13 @@
     avi_cloud_name: "{{ cloud_name | default('Default-Cloud') }}"
     avi_dns_vs_name: dns
     avi_webapp_datascript_name: ds-webapp
+    # "Non-significant logs" (Analytics > Log settings) of both virtual services: the controller's full_client_logs.
+    # Its default is a 30-minute window and a throttle of 10 logs/s; here it stays on (duration 0 = no end) and
+    # unthrottled (throttle 0). Variables: full_client_logs_duration (minutes) and full_client_logs_throttle (logs/s).
+    avi_full_client_logs:
+      enabled: true
+      duration: "{{ full_client_logs_duration | default(0) | int }}"
+      throttle: "{{ full_client_logs_throttle | default(0) | int }}"
     avi_credentials:
       api_version: "{{ avi_version }}"
       controller: "{{ controller }}"
@@ -222,6 +229,8 @@
         services:
           - port: 53
         vsvip_ref: "/api/vsvip/?name=vsvip-dns"
+        analytics_policy:
+          full_client_logs: "{{ avi_full_client_logs }}"
 
     # The controller's DNS virtual service (System settings > DNS Virtual Services), added with a PATCH.
     - name: Update system config with DNS VS
@@ -281,8 +290,5 @@
             enabled: true
           significant_log_throttle: 0
           client_insights: NO_INSIGHTS
-          full_client_logs:
-            duration: 30
-            throttle: 10
-            enabled: true
+          full_client_logs: "{{ avi_full_client_logs }}"
           all_headers: true
