@@ -88,7 +88,7 @@ keep their JSON types, so lists and dictionaries are fine.
 
 Other knobs (environment): `AVI_PLAYBOOKS` (override the list), `AVI_READY_PATH` (API path that
 answers 200 once a controller is up, default `/api/initial-data`), `READY_RETRIES`/`READY_DELAY`
-(controllers, default 90 x 10 s), `HOST_READY_RETRIES`/`HOST_READY_DELAY` (SSH on the site's hosts,
+(controllers, default 270 x 10 s, about 45 min - run.sh starts before the operator has created the controllers), `HOST_READY_RETRIES`/`HOST_READY_DELAY` (SSH on the site's hosts,
 default 360 x 15 s, about 90 min - the operator builds a disk-sized template on first use, which
 delays the hosts), `FORCE=1` (re-run what already succeeded), `VARS_FILE`, `LOG`, `STATE_DIR`.
 A playbook that succeeded for a site leaves a marker in `/var/lib/avi-playbooks/` and is skipped

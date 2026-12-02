@@ -19,7 +19,7 @@
 #   VARS_FILE         default /etc/avi-ansible/vars.json
 #   AVI_PLAYBOOKS     overrides the playbook list of the vars file (space separated, relative to ansible/)
 #   AVI_READY_PATH    API path that answers 200 once a controller is up (default /api/initial-data)
-#   READY_RETRIES / READY_DELAY   readiness polling for controllers (default 90 x 10s)
+#   READY_RETRIES / READY_DELAY   readiness polling for controllers (default 270 x 10s, ~45 min)
 #   HOST_READY_RETRIES / HOST_READY_DELAY   same for the SSH port of the site's hosts (default
 #                     360 x 15s, ~90 min): the operator creates the hosts after building their
 #                     disk-sized template on first use (a ~600 MB upload, ~30 min and more on a slow
@@ -30,7 +30,7 @@
 #                     succeeded, run.sh sets a VM metadata key on this VM and the operator then deletes it
 : "${VARS_FILE:=/etc/avi-ansible/vars.json}"
 : "${AVI_READY_PATH:=/api/initial-data}"
-: "${READY_RETRIES:=90}"
+: "${READY_RETRIES:=270}"
 : "${READY_DELAY:=10}"
 : "${HOST_READY_RETRIES:=360}"
 : "${HOST_READY_DELAY:=15}"
