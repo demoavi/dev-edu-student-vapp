@@ -1,0 +1,144 @@
+---
+# needs: controller
+# Creates a custom read-only role (READ_ACCESS on every object type) and a user that has only that role.
+# Per site on purpose: put readonly_user_password (and optionally readonly_user, readonly_role) in the
+# vars of the site that should get the user; without readonly_user_password this playbook does nothing, so
+# the other sites are not touched.
+#
+# Why a role of our own: the controller has no built-in read-only role (Application-Operator can still
+# write a few object types). The privileges are not hard-coded: they are the resource list of the built-in
+# System-Admin role of THIS controller, every entry set to READ_ACCESS, so it follows the controller version.
+# Plain REST calls (ansible.builtin.uri, no avisdk and no collection needed): a session login, then the
+# cookie, CSRF token and Referer the controller wants on writes (HTTP basic authentication is off by default).
+# Safe to re-run: the role and the user are created when missing, otherwise updated (the user's password
+# is only sent when the user is created, so a re-run does not reset it).
+# Variables: controller, avi_version, avi_username, avi_password (as for the other playbooks), then
+#   readonly_user_password   required to do anything; the controller's password check wants 12+ characters with a digit,
+#                            an upper and a lower case letter and a special character (! # @ work; - and _ are refused)
+#   readonly_user            default readonly
+#   readonly_role            default read-only
+- hosts: localhost
+  gather_facts: false
+  vars:
+    ro_user: "{{ readonly_user | default('readonly') }}"
+    ro_role: "{{ readonly_role | default('read-only') }}"
+    base: "https://{{ controller }}"
+  tasks:
+    - name: Nothing to do for this site (no readonly_user_password)
+      ansible.builtin.meta: end_play
+      when: readonly_user_password is not defined or readonly_user_password | length == 0
+
+    - name: Log in to the controller (session)
+      ansible.builtin.uri:
+        url: "{{ base }}/login"
+        method: POST
+        body_format: form-urlencoded
+        body:
+          username: "{{ avi_username }}"
+          password: "{{ avi_password }}"
+        validate_certs: false
+        status_code: 200
+      register: login
+      no_log: true
+
+    - name: Remember the session headers
+      ansible.builtin.set_fact:
+        avi_hdr:
+          Cookie: "sessionid={{ login.cookies.sessionid }}; csrftoken={{ login.cookies.csrftoken }}"
+          X-CSRFToken: "{{ login.cookies.csrftoken }}"
+          Referer: "{{ base }}"
+          X-Avi-Version: "{{ avi_version }}"
+          X-Avi-Tenant: admin
+          Content-Type: application/json
+      no_log: true
+
+    - name: Get the built-in System-Admin role (list of every object type)
+      ansible.builtin.uri:
+        url: "{{ base }}/api/role?name=System-Admin"
+        headers: "{{ avi_hdr }}"
+        validate_certs: false
+      register: sysadmin
+
+    - name: Get the read-only role if it exists
+      ansible.builtin.uri:
+        url: "{{ base }}/api/role?name={{ ro_role }}"
+        headers: "{{ avi_hdr }}"
+        validate_certs: false
+      register: role_now
+
+    - name: Build the read-only privileges
+      ansible.builtin.set_fact:
+        ro_privileges: >-
+          {{ ro_privileges | default([]) + [{'resource': item.resource, 'type': 'READ_ACCESS'}] }}
+      loop: "{{ sysadmin.json.results[0].privileges }}"
+      loop_control:
+        label: "{{ item.resource }}"
+
+    - name: Create the read-only role
+      ansible.builtin.uri:
+        url: "{{ base }}/api/role"
+        method: POST
+        headers: "{{ avi_hdr }}"
+        body_format: json
+        body:
+          name: "{{ ro_role }}"
+          privileges: "{{ ro_privileges }}"
+        validate_certs: false
+        status_code: 201
+      when: role_now.json.count == 0
+      changed_when: true
+
+    - name: Update the read-only role
+      ansible.builtin.uri:
+        url: "{{ base }}/api/role/{{ role_now.json.results[0].uuid }}"
+        method: PUT
+        headers: "{{ avi_hdr }}"
+        body_format: json
+        body: "{{ role_now.json.results[0] | combine({'privileges': ro_privileges}) }}"
+        validate_certs: false
+        status_code: 200
+      when: role_now.json.count > 0
+      changed_when: true
+
+    - name: Get the user if it exists
+      ansible.builtin.uri:
+        url: "{{ base }}/api/user?username={{ ro_user }}"
+        headers: "{{ avi_hdr }}"
+        validate_certs: false
+      register: user_now
+
+    - name: Create the read-only user
+      ansible.builtin.uri:
+        url: "{{ base }}/api/user"
+        method: POST
+        headers: "{{ avi_hdr }}"
+        body_format: json
+        body:
+          username: "{{ ro_user }}"
+          name: "{{ ro_user }}"
+          password: "{{ readonly_user_password }}"
+          is_active: true
+          is_superuser: false
+          default_tenant_ref: "/api/tenant/?name=admin"
+          access:
+            - role_ref: "/api/role/?name={{ ro_role }}"
+              tenant_ref: "/api/tenant/?name=admin"
+              all_tenants: true
+        validate_certs: false
+        status_code: 201
+      when: user_now.json.count == 0
+      no_log: true
+
+    - name: Make sure the existing user only has the read-only role
+      ansible.builtin.uri:
+        url: "{{ base }}/api/user/{{ user_now.json.results[0].uuid }}"
+        method: PUT
+        headers: "{{ avi_hdr }}"
+        body_format: json
+        body: >-
+          {{ user_now.json.results[0] | combine({'is_superuser': false, 'is_active': true, 'access': [{
+               'role_ref': '/api/role/?name=' ~ ro_role, 'tenant_ref': '/api/tenant/?name=admin', 'all_tenants': true}]}) }}
+        validate_certs: false
+        status_code: 200
+      when: user_now.json.count > 0
+      no_log: true
