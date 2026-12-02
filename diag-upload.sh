@@ -11,7 +11,7 @@
 #   diagnostics_repo      git@github.com:<org>/<repo>.git (deploy key with write access)
 #   diagnostics_ssh_key   the deploy key (PEM / OpenSSH private key text)
 #   diagnostics_log_key   passphrase that encrypts the log (decrypt: see below). Without it the log is NOT uploaded, only the status.
-# The vApp uuid (branch instance/<uuid>) is asked from VCD with the login of /etc/avi-ansible/vcd.json (this VM's own parent vApp).
+# The vApp uuid (branch instance/<uuid>) is read from /etc/avi-ansible/vapp.json (operator-written), else asked from VCD with the login of /etc/avi-ansible/vcd.json (this VM's own parent vApp).
 #
 # Branch instance/<vApp uuid>, ONE commit that every upload amends and force-pushes, under instances/<uuid>/ :
 #   status.json              state (running|failed|done), phase ("<site>/<playbook>", "<site>/waiting-controller", ...), phase_exit_code, ...
@@ -23,6 +23,7 @@
 
 : "${VARS_FILE:=/etc/avi-ansible/vars.json}"
 : "${VCD_FILE:=/etc/avi-ansible/vcd.json}"
+: "${VAPP_FILE:=/etc/avi-ansible/vapp.json}"
 : "${STATE_DIR:=/var/lib/avi-playbooks}"
 : "${LOG:=/var/log/avi-playbooks.log}"
 STATUS_FILE="${STATE_DIR}/status.json"
@@ -57,6 +58,12 @@ write_secret "$(cfg diagnostics_log_key)" "${log_key_file}" || rm -f "${log_key_
 # --- the vApp uuid (and name) from VCD: this VM's parent. Cached once found. --------------------------------------------------------
 uuid="${AVI_DIAG_UUID:-$(cat "${WORK}/uuid" 2> /dev/null)}"
 vapp_name="${AVI_DIAG_VAPP_NAME:-$(cat "${WORK}/vapp_name" 2> /dev/null)}"
+if [ -z "${uuid}" ] && [ -r "${VAPP_FILE}" ]; then
+  # written by the operator on every ansible VM (no VCD login needed, works with destroyWhenDone: false)
+  uuid="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("uuid",""))' "${VAPP_FILE}" 2> /dev/null)"
+  vapp_name="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("vapp",""))' "${VAPP_FILE}" 2> /dev/null)"
+  [ -n "${uuid}" ] && echo "${uuid}" > "${WORK}/uuid"; [ -n "${vapp_name}" ] && echo "${vapp_name}" > "${WORK}/vapp_name"
+fi
 if [ -z "${uuid}" ]; then
   [ -r "${VCD_FILE}" ] || { say "no ${VCD_FILE}: cannot ask VCD for the vApp uuid"; exit 0; }
   vf() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "${VCD_FILE}" "$1"; }
