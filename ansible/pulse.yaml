@@ -1,0 +1,60 @@
+---
+# needs: controller
+# Registers this site's Avi controller with Avi cloud services (Pulse) and subscribes its license pool, by
+# running ../pulse.sh (bash + curl, the code of the SDDC bootstrap's Pulse section; no Ansible module involved).
+# Per site on purpose: put jwt_token and account_id in the vars of each site that should be registered (dc1, and dc2 where
+# it has its own token); without both, or with a <placeholder>, or with license_tier ENTERPRISE, this playbook does
+# nothing, so the other sites are not touched and keep the on-prem ENTERPRISE tier that base.yaml sets for them.
+# Run it after base.yaml: with both values set, base.yaml leaves the controller's default tier (ENTERPRISE with
+# Cloud Services), which only works once the controller is registered.
+# Registering is NOT undoable (each registration is a new asset in the account, nothing deregisters it) and the
+# subscription takes service units from the pool; a re-run is safe: a registered controller is not registered
+# again, a refreshed license is not subscribed again.
+# Variables: controller, avi_version, avi_username, avi_password (as for the other playbooks), then
+#   jwt_token, account_id      required to do anything
+#   pulse_dry_run              true: log in and read the status and the pool list only, change nothing
+#   pulse_name_prefix          registration name prefix (default edu-vapp, followed by a random string)
+#   pulse_email                contact of the registration (default avi.workshop@broadcom.com)
+#   pulse_license_soft_fail    true: no free service units in the pool is a warning, not a failure
+# NOT TESTED against a real controller (the script is tested against a mock of the API).
+- hosts: localhost
+  gather_facts: false
+  vars:
+    pulse_token: "{{ jwt_token | default('') }}"
+    pulse_account: "{{ account_id | default('') }}"
+    pulse_dry: "{{ pulse_dry_run | default(false) | bool }}"
+  tasks:
+    - name: Nothing to do for this site (no jwt_token and account_id, or tier ENTERPRISE)
+      ansible.builtin.meta: end_play
+      when: >-
+        pulse_token | length == 0 or pulse_token is match('^<.*>$')
+        or pulse_account | length == 0 or pulse_account is match('^<.*>$')
+        or (license_tier | default('')) == 'ENTERPRISE'
+
+    - name: All required variables are set
+      ansible.builtin.assert:
+        that:
+          - controller is defined and controller | length > 0
+          - avi_version is defined and avi_version | length > 0
+          - avi_username is defined and avi_username | length > 0
+          - avi_password is defined and avi_password | length > 0 and avi_password is not match('^<.*>$')
+
+    - name: Register the controller with Avi cloud services and subscribe the license pool
+      ansible.builtin.command: "bash {{ playbook_dir }}/../pulse.sh"
+      environment:
+        AVI_CONTROLLER: "{{ controller }}"
+        AVI_VERSION: "{{ avi_version }}"
+        AVI_USERNAME: "{{ avi_username }}"
+        AVI_PASSWORD: "{{ avi_password }}"
+        PULSE_JWT_TOKEN: "{{ pulse_token }}"
+        PULSE_ACCOUNT_ID: "{{ pulse_account }}"
+        PULSE_NAME_PREFIX: "{{ pulse_name_prefix | default('edu-vapp') }}"
+        PULSE_EMAIL: "{{ pulse_email | default('avi.workshop@broadcom.com') }}"
+        PULSE_LICENSE_SOFT_FAIL: "{{ (pulse_license_soft_fail | default(false) | bool) | string | lower }}"
+        DRY_RUN: "{{ '1' if pulse_dry else '' }}"
+      register: pulse
+      changed_when: "'DRY RUN' not in pulse.stdout and 'skipping the registration' not in pulse.stdout"
+
+    - name: What the script did
+      ansible.builtin.debug:
+        msg: "{{ pulse.stdout_lines }}"
