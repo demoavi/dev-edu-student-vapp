@@ -1,0 +1,218 @@
+#!/bin/bash
+# Builds a vanilla Kubernetes cluster (kubeadm + containerd + Antrea) on already-created Ubuntu VMs: the first node of
+# K8S_NODES becomes the control plane, the others join as workers. Ported from scripts/k8s-bootstrap.sh (the shared
+# vApp's cluster: node prerequisites, kubeadm init, Antrea with NodePortLocal, join, wait for Ready) minus everything
+# that is not needed for a plain cluster (no AKO, Gateway API, local-path, cert-manager, Gitea). NodePortLocal is
+# switched on anyway: it costs nothing and keeps AKO possible later.
+# Called by ansible/k8s.yaml; can be run by hand from the bootstrap VM (as any user that has the key).
+# Plain bash + ssh: every kubectl runs ON the control plane over SSH (the bootstrap VM has no kubectl and is destroyed
+# later), and the kubeconfig is copied to ~<K8S_SSH_USER>/.kube/config there, so `kubectl get nodes` works on it.
+#
+# Environment:
+#   K8S_NODES        "name=ip name=ip ..."  first = control plane, the others workers; name = the Kubernetes node name   required
+#   K8S_SSH_KEY      private key file that logs in as K8S_SSH_USER on every node                                     required
+#   K8S_SSH_USER     default ubuntu
+#   K8S_VERSION      default v1.34.12   (one the AKO of the shared vApp supports: 1.29-1.34)
+#   K8S_ANTREA_VERSION  default v2.7.0
+#   K8S_POD_CIDR     default 10.244.0.0/16        K8S_SERVICE_CIDR   default 10.112.0.0/16   (must not overlap the lab networks)
+#   K8S_WORK_DIR     logs of the node steps, default /var/lib/avi-playbooks/k8s
+#   DRY_RUN=1        wait for SSH, then only report what each node has (prepared / initialised / joined); changes nothing
+#   K8S_SSH_RETRIES x K8S_SSH_DELAY      how long to wait for the nodes (default 360 x 15 s = 90 min: the operator creates
+#                    the VMs late, after building their disk-sized template)
+#   K8S_READY_RETRIES  x 10 s for all nodes to be Ready (default 90)
+# Safe to re-run: a prepared node, an initialised control plane, a joined worker and an installed Antrea are left alone.
+set -uo pipefail
+
+log() { echo "$(date '+%F %T') k8s: $*"; }
+WORK_DIR="${K8S_WORK_DIR:-/var/lib/avi-playbooks/k8s}"
+mkdir -p "${WORK_DIR}" 2> /dev/null || WORK_DIR="$(mktemp -d)"
+# die <message> [logfile]: the last lines of the failing step's log go to the output, where Ansible shows them
+die() {
+  log "ERROR: $1"
+  [ -n "${2:-}" ] && [ -s "$2" ] && { log "last lines of $2:"; tail -n 15 "$2" | sed 's/^/    /'; }
+  exit 1
+}
+
+: "${K8S_NODES:?K8S_NODES is not set (\"name=ip name=ip ...\", first = control plane)}"
+: "${K8S_SSH_KEY:?K8S_SSH_KEY is not set}"
+[ -r "${K8S_SSH_KEY}" ] || die "cannot read the SSH key ${K8S_SSH_KEY}"
+SSH_USER="${K8S_SSH_USER:-ubuntu}"
+K8S_VERSION="${K8S_VERSION:-v1.34.12}"
+K8S_ANTREA_VERSION="${K8S_ANTREA_VERSION:-v2.7.0}"
+K8S_POD_CIDR="${K8S_POD_CIDR:-10.244.0.0/16}"
+K8S_SERVICE_CIDR="${K8S_SERVICE_CIDR:-10.112.0.0/16}"
+SSH_RETRIES="${K8S_SSH_RETRIES:-360}"
+SSH_DELAY="${K8S_SSH_DELAY:-15}"
+READY_RETRIES="${K8S_READY_RETRIES:-90}"
+DRY_RUN="${DRY_RUN:-}"; [ "${DRY_RUN}" = "0" ] && DRY_RUN=""
+[[ "${K8S_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "K8S_VERSION '${K8S_VERSION}' is not like v1.34.12"
+
+declare -a NAMES=()
+declare -A IPS=()
+for entry in ${K8S_NODES}; do
+  [[ "${entry}" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?=[0-9.]+$ ]] || die "K8S_NODES entry '${entry}' is not name=ip (name: lowercase letters, digits, - and .)"
+  NAMES+=("${entry%%=*}"); IPS["${entry%%=*}"]="${entry#*=}"
+done
+[ "${#NAMES[@]}" -ge 1 ] || die "K8S_NODES is empty"
+CP_NAME="${NAMES[0]}"; CP_IP="${IPS[${CP_NAME}]}"
+TOTAL="${#NAMES[@]}"
+
+# -n: ssh must not read (and swallow) this script's stdin; node_ssh_in is for the calls that pipe a script in
+node_ssh() { # <ip> <command...>
+  local ip=$1; shift
+  ssh -n -i "${K8S_SSH_KEY}" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    -o ConnectTimeout=10 -o ServerAliveInterval=30 "${SSH_USER}@${ip}" "$@"
+}
+node_ssh_in() { # <ip> <command...>; the script comes on stdin
+  local ip=$1; shift
+  ssh -i "${K8S_SSH_KEY}" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+    -o ConnectTimeout=10 -o ServerAliveInterval=30 "${SSH_USER}@${ip}" "$@"
+}
+kc() { node_ssh "${CP_IP}" "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf $*"; }
+
+log "cluster: control plane ${CP_NAME} (${CP_IP}), $((TOTAL - 1)) worker(s), Kubernetes ${K8S_VERSION}, Antrea ${K8S_ANTREA_VERSION}, pods ${K8S_POD_CIDR}, services ${K8S_SERVICE_CIDR}${DRY_RUN:+ (DRY RUN: read only)}"
+
+# 1. wait for SSH (and cloud-init) on every node
+for name in "${NAMES[@]}"; do
+  ip="${IPS[${name}]}"; attempt=1
+  until node_ssh "${ip}" "sudo cloud-init status --wait > /dev/null 2>&1; true" > /dev/null 2>&1; do
+    [ "${attempt}" -ge "${SSH_RETRIES}" ] && die "${name} (${ip}) not reachable over SSH as ${SSH_USER} after $((SSH_RETRIES * SSH_DELAY)) s (VM not created yet? static IP, VLAN or the key not applied?)"
+    attempt=$((attempt + 1)); sleep "${SSH_DELAY}"
+  done
+  log "${name} (${ip}) reachable"
+done
+
+prepared() { node_ssh "$1" "command -v kubeadm > /dev/null && [ -f /etc/containerd/config.toml ] && grep -q 'SystemdCgroup = true' /etc/containerd/config.toml" > /dev/null 2>&1; }
+initialised() { node_ssh "${CP_IP}" "sudo test -f /etc/kubernetes/admin.conf" > /dev/null 2>&1; }
+
+if [ -n "${DRY_RUN}" ]; then
+  for name in "${NAMES[@]}"; do
+    prepared "${IPS[${name}]}" && p="prepared" || p="not prepared"
+    log "DRY RUN: ${name}: ${p}"
+  done
+  if initialised; then
+    log "DRY RUN: ${CP_NAME}: control plane initialised; nodes:"
+    kc get nodes --no-headers 2> /dev/null | sed 's/^/    /'
+  else
+    log "DRY RUN: ${CP_NAME}: not initialised, would run kubeadm init, install Antrea, join the workers"
+  fi
+  log "done"; exit 0
+fi
+
+# 2. node prerequisites: kernel modules and sysctls, containerd (systemd cgroups), kubeadm/kubelet/kubectl at the pinned version
+cat > "${WORK_DIR}/node-prep.sh" <<'NODE_PREP_EOF'
+#!/bin/bash
+# Run as root on each node: kernel prerequisites, containerd (systemd cgroups), kubeadm/kubelet/kubectl $1 (e.g. v1.34.12)
+set -e
+export DEBIAN_FRONTEND=noninteractive
+k8s_version="$1"
+k8s_minor="$(echo "${k8s_version}" | cut -d. -f1-2)"
+retry() { local n=1; until "$@"; do [ "${n}" -ge 8 ] && return 1; n=$((n + 1)); sleep 15; done; }
+[ "$(nproc)" -ge 2 ] || { echo "kubeadm needs at least 2 CPUs, this node has $(nproc) (size the VM in the CR: cpu: 4)" >&2; exit 1; }
+[ "$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)" -ge 1700 ] || { echo "kubeadm needs about 2 GB of memory (size the VM in the CR: memoryGb: 8)" >&2; exit 1; }
+swapoff -a
+sed -i '/ swap / s/^/#/' /etc/fstab
+printf 'overlay\nbr_netfilter\n' > /etc/modules-load.d/k8s.conf
+modprobe overlay
+modprobe br_netfilter
+printf 'net.bridge.bridge-nf-call-iptables = 1\nnet.bridge.bridge-nf-call-ip6tables = 1\nnet.ipv4.ip_forward = 1\n' > /etc/sysctl.d/99-k8s.conf
+sysctl --system > /dev/null
+retry apt-get update -y
+retry apt-get install -y apt-transport-https ca-certificates curl gpg containerd
+mkdir -p /etc/containerd
+containerd config default > /etc/containerd/config.toml
+sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+systemctl restart containerd
+systemctl enable containerd > /dev/null 2>&1
+mkdir -p /etc/apt/keyrings
+retry curl -fsSL "https://pkgs.k8s.io/core:/stable:/${k8s_minor}/deb/Release.key" -o /tmp/k8s-release.key
+gpg --dearmor --yes -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg /tmp/k8s-release.key
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/${k8s_minor}/deb/ /" > /etc/apt/sources.list.d/kubernetes.list
+retry apt-get update -y
+pkg_version="$(apt-cache madison kubeadm | awk -v v="${k8s_version#v}" '$3 ~ "^" v "-" {print $3; exit}')"
+[ -n "${pkg_version}" ] || { echo "no kubeadm package for ${k8s_version} in channel ${k8s_minor}" >&2; exit 1; }
+retry apt-get install -y "kubelet=${pkg_version}" "kubeadm=${pkg_version}" "kubectl=${pkg_version}"
+apt-mark hold kubelet kubeadm kubectl > /dev/null
+systemctl enable kubelet > /dev/null 2>&1
+echo "node prepared: kubeadm $(kubeadm version -o short)"
+NODE_PREP_EOF
+for name in "${NAMES[@]}"; do
+  ip="${IPS[${name}]}"
+  if prepared "${ip}"; then
+    log "${name} already prepared"
+  else
+    log "preparing ${name} (${ip}): containerd + kubeadm ${K8S_VERSION}"
+    node_ssh_in "${ip}" "sudo bash -s -- ${K8S_VERSION}" < "${WORK_DIR}/node-prep.sh" > "${WORK_DIR}/prep-${name}.log" 2>&1 \
+      || die "preparing ${name} failed" "${WORK_DIR}/prep-${name}.log"
+  fi
+done
+
+# 3. control plane
+if initialised; then
+  log "${CP_NAME} already initialised"
+else
+  log "kubeadm init on ${CP_NAME} (${CP_IP})"
+  node_ssh "${CP_IP}" "sudo kubeadm init --kubernetes-version ${K8S_VERSION} --pod-network-cidr ${K8S_POD_CIDR} --service-cidr ${K8S_SERVICE_CIDR} --node-name ${CP_NAME} --apiserver-advertise-address ${CP_IP}" \
+    > "${WORK_DIR}/kubeadm-init.log" 2>&1 || die "kubeadm init failed on ${CP_NAME}" "${WORK_DIR}/kubeadm-init.log"
+fi
+# the lab user can run kubectl on the control plane (and keeps it when the bootstrap VM is gone)
+node_ssh "${CP_IP}" "mkdir -p ~/.kube && sudo cp /etc/kubernetes/admin.conf ~/.kube/config && sudo chown \$(id -u):\$(id -g) ~/.kube/config && chmod 600 ~/.kube/config" > /dev/null 2>&1 \
+  || log "WARNING: could not copy the kubeconfig to ~${SSH_USER}/.kube/config on ${CP_NAME}"
+attempt=1
+until kc get nodes > /dev/null 2>&1; do
+  [ "${attempt}" -ge 30 ] && die "the API server of ${CP_NAME} (${CP_IP}:6443) does not answer"
+  attempt=$((attempt + 1)); sleep 10
+done
+
+# 4. CNI before the workers (nodes only turn Ready once it runs): Antrea with NodePortLocal enabled
+if kc get daemonset antrea-agent -n kube-system > /dev/null 2>&1; then
+  log "Antrea already installed"
+else
+  log "installing Antrea ${K8S_ANTREA_VERSION} (NodePortLocal on)"
+  node_ssh_in "${CP_IP}" "sudo bash -s -- ${K8S_ANTREA_VERSION}" > "${WORK_DIR}/antrea-install.log" 2>&1 <<'ANTREA_EOF' || die "installing Antrea failed" "${WORK_DIR}/antrea-install.log"
+set -e
+v="$1"
+n=1; until curl -fsSL -o /tmp/antrea.yml "https://github.com/antrea-io/antrea/releases/download/${v}/antrea.yml"; do [ "${n}" -ge 8 ] && { echo "download of Antrea ${v} failed" >&2; exit 1; }; n=$((n + 1)); sleep 15; done
+python3 - /tmp/antrea.yml <<'PY'
+import sys
+path = sys.argv[1]
+text = open(path).read()
+start = text.index("    nodePortLocal:")                      # antrea-agent.conf in the antrea-config ConfigMap
+off = "      enable: false"
+pos = text.index(off, start)
+open(path, "w").write(text[:pos] + "      enable: true" + text[pos + len(off):])
+PY
+kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /tmp/antrea.yml
+ANTREA_EOF
+fi
+
+# 5. workers: a fresh join command (tokens expire after 24 h), only for nodes not in the cluster yet
+join_command=""
+for name in "${NAMES[@]:1}"; do
+  if kc get node "${name}" > /dev/null 2>&1; then
+    log "${name} already joined"
+    continue
+  fi
+  if [ -z "${join_command}" ]; then
+    join_command="$(node_ssh "${CP_IP}" "sudo kubeadm token create --print-join-command" 2> /dev/null)"
+    [ -n "${join_command}" ] || die "unable to create a join command on ${CP_NAME}"
+  fi
+  log "joining ${name} (${IPS[${name}]})"
+  node_ssh "${IPS[${name}]}" "sudo ${join_command} --node-name ${name}" > "${WORK_DIR}/join-${name}.log" 2>&1 \
+    || die "joining ${name} failed" "${WORK_DIR}/join-${name}.log"
+done
+
+# 6. all nodes Ready
+attempt=1
+while true; do
+  ready="$(kc get nodes --no-headers 2> /dev/null | awk '$2 == "Ready"' | wc -l)"
+  [ "${ready}" -ge "${TOTAL}" ] && break
+  if [ "${attempt}" -ge "${READY_RETRIES}" ]; then
+    kc get nodes 2>&1 | sed 's/^/    /'
+    die "only ${ready}/${TOTAL} nodes Ready after $((READY_RETRIES * 10)) s (on ${CP_NAME}: kubectl get nodes; kubectl -n kube-system get pods)"
+  fi
+  attempt=$((attempt + 1)); sleep 10
+done
+log "all ${TOTAL} nodes Ready:"
+kc get nodes -o wide 2>&1 | sed 's/^/    /'
+log "done: on ${CP_NAME} (${CP_IP}) as ${SSH_USER}, kubectl get nodes"

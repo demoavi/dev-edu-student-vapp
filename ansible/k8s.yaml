@@ -1,0 +1,68 @@
+---
+# needs: none
+# Builds a Kubernetes cluster (kubeadm + containerd + Antrea) on this site's k8s VMs by running ../k8s.sh (bash + ssh;
+# ported from the shared vApp's scripts/k8s-bootstrap.sh). The script waits by itself for the VMs to answer on SSH
+# (the operator creates them late), so this playbook needs no controller or host wait.
+# Per site: it only does something on a site with k8s_nodes in its vars (dc1); the first node is the control plane.
+# Variables (site vars:)
+#   k8s_nodes              list of {name, address}, first = control plane; empty/absent = nothing to do
+#   k8s_version            default v1.34.12        k8s_antrea_version   default v2.7.0
+#   k8s_pod_cidr           default 10.244.0.0/16   k8s_service_cidr     default 10.112.0.0/16
+#   lsc_private_key        the key of the lab VMs (shared vars), logs in as lsc_ssh_user (default ubuntu)
+#   k8s_dry_run            true: wait for SSH and report the state of each node only
+# Safe to re-run (see k8s.sh). Run it last: it can take 10-20 minutes and a failure ends the site's playbook list.
+# NOT TESTED on real VMs (the script is tested against a mock of ssh/kubeadm).
+- hosts: localhost
+  gather_facts: false
+  vars:
+    nodes: "{{ k8s_nodes | default([]) }}"
+  tasks:
+    - name: Nothing to do for this site (no k8s_nodes)
+      ansible.builtin.meta: end_play
+      when: nodes | length == 0
+
+    - name: All required variables are set
+      ansible.builtin.assert:
+        that:
+          - lsc_private_key is defined and lsc_private_key | length > 0 and lsc_private_key is not match('^<.*>$')
+          - nodes | map(attribute='name') | list | length == nodes | length
+          - nodes | map(attribute='address') | list | length == nodes | length
+
+    - name: Build the cluster
+      block:
+        - name: Temporary key file (removed at the end)
+          ansible.builtin.tempfile:
+            state: file
+            prefix: k8s-key-
+          register: keyfile
+
+        - name: Write the key
+          ansible.builtin.copy:
+            content: "{{ lsc_private_key | trim }}\n"
+            dest: "{{ keyfile.path }}"
+            mode: "0600"
+          no_log: true
+
+        - name: Run k8s.sh
+          ansible.builtin.command: "bash {{ playbook_dir }}/../k8s.sh"
+          environment:
+            K8S_NODES: "{{ nodes | map(attribute='name') | zip(nodes | map(attribute='address')) | map('join', '=') | join(' ') }}"
+            K8S_SSH_KEY: "{{ keyfile.path }}"
+            K8S_SSH_USER: "{{ lsc_ssh_user | default('ubuntu') }}"
+            K8S_VERSION: "{{ k8s_version | default('v1.34.12') }}"
+            K8S_ANTREA_VERSION: "{{ k8s_antrea_version | default('v2.7.0') }}"
+            K8S_POD_CIDR: "{{ k8s_pod_cidr | default('10.244.0.0/16') }}"
+            K8S_SERVICE_CIDR: "{{ k8s_service_cidr | default('10.112.0.0/16') }}"
+            DRY_RUN: "{{ '1' if (k8s_dry_run | default(false) | bool) else '' }}"
+          register: k8s
+          changed_when: "'DRY RUN' not in k8s.stdout and ('preparing' in k8s.stdout or 'kubeadm init' in k8s.stdout or 'joining' in k8s.stdout)"
+
+        - name: What the script did
+          ansible.builtin.debug:
+            msg: "{{ k8s.stdout_lines }}"
+      always:
+        - name: Remove the key file
+          ansible.builtin.file:
+            path: "{{ keyfile.path }}"
+            state: absent
+          when: keyfile is defined and keyfile.path is defined
