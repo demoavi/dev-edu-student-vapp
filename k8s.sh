@@ -16,6 +16,8 @@
 #   K8S_ANTREA_VERSION  default v2.7.0
 #   K8S_POD_CIDR     default 10.244.0.0/16        K8S_SERVICE_CIDR   default 10.112.0.0/16   (must not overlap the lab networks)
 #   K8S_WORK_DIR     logs of the node steps, default /var/lib/avi-playbooks/k8s
+#   K8S_IMAGE_GLOB   image archives imported into containerd on every worker before the manifests (default /home/ubuntu/*.tar.gz)
+#   K8S_MANIFEST_DIR *.yaml files applied on the cluster at the end (default: k8s-manifests/ next to this script)
 #   DRY_RUN=1        wait for SSH, then only report what each node has (prepared / initialised / joined); changes nothing
 #   K8S_SSH_RETRIES x K8S_SSH_DELAY      how long to wait for the nodes (default 360 x 15 s = 90 min: the operator creates
 #                    the VMs late, after building their disk-sized template)
@@ -25,6 +27,7 @@ set -uo pipefail
 
 log() { echo "$(date '+%F %T') k8s: $*"; }
 WORK_DIR="${K8S_WORK_DIR:-/var/lib/avi-playbooks/k8s}"
+MANIFEST_DIR="${K8S_MANIFEST_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/k8s-manifests}"
 mkdir -p "${WORK_DIR}" 2> /dev/null || WORK_DIR="$(mktemp -d)"
 # die <message> [logfile]: the last lines of the failing step's log go to the output, where Ansible shows them
 die() {
@@ -213,6 +216,42 @@ while true; do
   fi
   attempt=$((attempt + 1)); sleep 10
 done
+# 7. role label of the workers (what `kubectl get nodes` shows in ROLES; kubeadm only sets it on the control plane).
+# --overwrite: a re-run is harmless. Not fatal: the cluster works without it.
+if [ "${TOTAL}" -gt 1 ]; then
+  kc label node "${NAMES[@]:1}" node-role.kubernetes.io/worker= --overwrite > "${WORK_DIR}/label.log" 2>&1 \
+    && log "worker label set on ${NAMES[*]:1}" \
+    || log "WARNING: could not label the workers (see ${WORK_DIR}/label.log); kubectl label node <name> node-role.kubernetes.io/worker="
+fi
+
+# 8. local images: every K8S_IMAGE_GLOB archive (docker save, optionally gzipped; the ISO of the bootstrap VM puts them in
+# /home/ubuntu) is imported into containerd of every WORKER, so the pods start without a registry pull (the manifests use
+# a pinned tag, which means imagePullPolicy IfNotPresent). Importing again is harmless. Not fatal: kubelet pulls normally.
+shopt -s nullglob
+IMAGE_FILES=(${K8S_IMAGE_GLOB:-/home/ubuntu/*.tar.gz})
+shopt -u nullglob
+for image_file in "${IMAGE_FILES[@]}"; do
+  for name in "${NAMES[@]:1}"; do
+    if node_ssh_in "${IPS[${name}]}" "sudo ctr -n k8s.io images import -" < "${image_file}" > "${WORK_DIR}/image-${name}.log" 2>&1; then
+      log "imported $(basename "${image_file}") on ${name}"
+    else
+      log "WARNING: could not import $(basename "${image_file}") on ${name} (see ${WORK_DIR}/image-${name}.log), the image will be pulled instead"
+    fi
+  done
+done
+
+# 9. manifests: every *.yaml of K8S_MANIFEST_DIR is applied on the cluster (kubectl apply, so a re-run only updates).
+# Runs after the worker label on purpose: dev-lab-web.yaml selects node-role.kubernetes.io/worker. Not fatal.
+for manifest in "${MANIFEST_DIR}"/*.yaml; do
+  [ -f "${manifest}" ] || continue
+  if node_ssh_in "${CP_IP}" "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f -" < "${manifest}" > "${WORK_DIR}/apply-$(basename "${manifest}").log" 2>&1; then
+    log "applied $(basename "${manifest}")"
+  else
+    log "WARNING: kubectl apply of $(basename "${manifest}") failed (see ${WORK_DIR}/apply-$(basename "${manifest}").log)"
+  fi
+done
+
 log "all ${TOTAL} nodes Ready:"
 kc get nodes -o wide 2>&1 | sed 's/^/    /'
+kc get daemonset,service -o wide 2>&1 | sed 's/^/    /'
 log "done: on ${CP_NAME} (${CP_IP}) as ${SSH_USER}, kubectl get nodes"

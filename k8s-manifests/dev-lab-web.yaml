@@ -1,0 +1,43 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: dev-lab-web
+  labels:
+    app: dev-lab-web
+spec:
+  selector:
+    matchLabels:
+      app: dev-lab-web
+  template:
+    metadata:
+      labels:
+        app: dev-lab-web
+    spec:
+      # Targets only worker nodes (excludes control-plane/master nodes)
+      nodeSelector:
+        node-role.kubernetes.io/worker: ""
+      containers:
+        - name: dev-lab-web
+          image: tacobayle/dev-lab-web:1.3
+          ports:
+            - name: http
+              containerPort: 80
+              protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dev-lab-web
+  labels:
+    app: dev-lab-web
+spec:
+  type: NodePort
+  selector:
+    app: dev-lab-web
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
+      targetPort: http
+      # Optional: remove nodePort to let Kubernetes pick a free port in 30000-32767
+      nodePort: 30080
