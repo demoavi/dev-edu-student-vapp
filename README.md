@@ -21,7 +21,7 @@ operator writes it to `/etc/avi-ansible/vars.json` (mode 0600, it holds password
     ansible:
       repo: https://github.com/demoavi/dev-edu-student-vapp.git
       ref: main                    # optional
-      playbooks: [docker.yaml, base.yaml, lsc-hosts.yaml]   # optional, run in this order, relative to ansible/
+      playbooks: [docker.yaml, base.yaml, lsc-hosts.yaml, avi-lsc-cloud.yaml]   # optional, run in this order, relative to ansible/
       shared:                      # given to every site
         avi_username: admin
         avi_password: ...
@@ -54,7 +54,7 @@ A playbook declares what it needs in a comment line: `# needs: controller`, `# n
 `# needs: controller hosts` (no line means `controller`). `run.sh` waits for the controller's API
 and/or for SSH on the site's hosts only before the first playbook that needs it. So `docker.yaml`
 (`needs: hosts`) starts as soon as the hosts answer, while the controller is still booting, then
-`base.yaml` (`needs: controller`) waits for the controller, and `lsc-hosts.yaml` needs both.
+`base.yaml` (`needs: controller`) waits for the controller, and `lsc-hosts.yaml` needs both. `avi-lsc-cloud.yaml` (`needs: controller`) is the Avi side and comes after it.
 
 ## Inventory for the hosts
 
@@ -101,7 +101,7 @@ next time.
   configuration (DNS/NTP servers, welcome workflow, license tier), creates the SSH cloud connector
   user (`credsLsc`) the Linux Server Cloud will use to reach the Ubuntu hosts, and sets the
   configuration backup passphrase (the admin password).
-- `lsc-hosts.yaml` has a second play that creates the Linux server cloud on the controller from the
+- `avi-lsc-cloud.yaml` creates the Linux server cloud on the controller from the
   site's hosts (`lsc_hosts`: name and address of each host listed under the site in the CR). Optional
   variables: `cloud_name` (`Default-Cloud`), `se_cpu` (1) and `se_memory_gb` (2) per host,
   `se_sys_disk_gb` (10), `se_log_disk_gb` (5), `lsc_user_name` (`credsLsc`). The playbook's success

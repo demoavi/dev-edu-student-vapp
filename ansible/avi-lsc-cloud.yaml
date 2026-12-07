@@ -1,0 +1,333 @@
+---
+# needs: controller
+# Per site, after lsc-hosts.yaml (which prepares the hosts): everything on the Avi controller's API for the Linux server cloud,
+# built from the site's `lsc_hosts` (name and address of each host listed under the site in the CR, so the right hosts always
+# end up with the right controller). Needs the cloud connector user created by base.yaml. NOT TESTED against a controller yet.
+# Order: DNS profile, cloud without hosts, VIP network + IPAM profile (when vip_subnet is set), then the SE groups, then the cloud
+# again with the hosts (and the IPAM profile), then the virtual services, the DNS virtual service in the system config, the
+# web app DataScriptSet and the HTTP virtual service.
+# Variables (all optional, set them in the CR's ansible.shared or the site's vars):
+#   cloud_name (Default-Cloud), se_cpu (1) and se_memory_gb (2) per host, se_sys_disk_gb (10), se_log_disk_gb (5), lsc_user_name (credsLsc).
+#   A host with a `seg` in the CR (lsc_hosts[].seg) is put in that service engine group, created here; hosts without one stay in Default-Group.
+#   dns_domain, dns_vip, dns_seg, web_seg and either vip_subnet + vip_range_begin + vip_range_end (the web VIP is auto-allocated from
+#   that range, the DNS VIP stays static) or a static web_vip; full_client_logs_duration / full_client_logs_throttle.
+# The playbook runs as a whole per site and is re-runnable. To re-apply changed variables after it succeeded, run run.sh with FORCE=1.
+- hosts: localhost
+  gather_facts: false
+  collections:
+    - vmware.alb
+
+  vars:
+    lsc_user: "{{ lsc_user_name | default('credsLsc') }}"
+    avi_cloud_name: "{{ cloud_name | default('Default-Cloud') }}"
+    avi_dns_vs_name: dns
+    avi_webapp_datascript_name: ds-webapp
+    # "Non-significant logs" (Analytics > Log settings) of both virtual services: the controller's full_client_logs.
+    # Its default is a 30-minute window and a throttle of 10 logs/s; here it stays on (duration 0 = no end) and
+    # unthrottled (throttle 0). Variables: full_client_logs_duration (minutes) and full_client_logs_throttle (logs/s).
+    # VIP network + IPAM (optional per site): set vip_subnet (e.g. 172.16.130.0/24), vip_range_begin and vip_range_end in the
+    # site's vars to get a network (vip_network_name, default net-vip) with that static range for VIPs and an internal IPAM
+    # profile (ipam_profile_name, default ipam-lsc) that uses it and is attached to the cloud. Without vip_subnet none of it is done.
+    vip_network_enabled: "{{ vip_subnet is defined and vip_subnet | length > 0 }}"
+    vip_net_name: "{{ vip_network_name | default('net-vip') }}"
+    ipam_name: "{{ ipam_profile_name | default('ipam-lsc') }}"
+    avi_full_client_logs:
+      enabled: true
+      duration: "{{ full_client_logs_duration | default(0) | int }}"
+      throttle: "{{ full_client_logs_throttle | default(0) | int }}"
+    avi_credentials:
+      api_version: "{{ avi_version }}"
+      controller: "{{ controller }}"
+      username: "{{ avi_username }}"
+      password: "{{ avi_password }}"
+
+  tasks:
+    - name: The site has hosts to build the cloud from
+      ansible.builtin.assert:
+        that:
+          - lsc_hosts is defined and lsc_hosts | length > 0
+          - avi_version is defined and avi_version | length > 0
+          - dns_domain is defined and dns_domain | length > 0
+        fail_msg: "no lsc_hosts (hosts listed under the site in the CR) or no dns_domain (the site's DNS service domain, e.g. dc1.avi.net) for site {{ site | default('?') }}"
+
+    # The DNS profile (dns_domain from the site's vars in the CR) comes first: the cloud refers to it.
+    # A service engine group belongs to a cloud, so the order matters: (1) the cloud is created without
+    # hosts, (2) the groups listed in the CR are created, (3) the cloud is updated with its hosts, which
+    # now can refer to their group.
+    - name: Create Avi DNS provider without domain names - LSC
+      vmware.alb.avi_ipamdnsproviderprofile:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        name: "{{ dns_profile_name | default('dns-avi-lsc') }}"
+        type: IPAMDNS_TYPE_INTERNAL_DNS
+        internal_profile:
+          dns_service_domain:
+            - domain_name: "{{ dns_domain }}"
+              pass_through: true
+              record_ttl: 100
+          ttl: 300
+
+    - name: Create the Linux server cloud
+      vmware.alb.avi_cloud:
+        avi_credentials: "{{ avi_credentials }}"
+        name: "{{ avi_cloud_name }}"
+        vtype: CLOUD_LINUXSERVER
+        dhcp_enabled: false
+        prefer_static_routes: false
+        dns_provider_ref: "/api/ipamdnsproviderprofile/?name={{ dns_profile_name | default('dns-avi-lsc') }}"
+        linuxserver_configuration:
+          se_sys_disk_size_GB: "{{ se_sys_disk_gb | default(10) | int }}"
+          se_log_disk_size_GB: "{{ se_log_disk_gb | default(5) | int }}"
+          se_inband_mgmt: false
+          ssh_user_ref: "/api/cloudconnectoruser/?name={{ lsc_user }}"
+      no_log: true
+
+    # The network belongs to the cloud (cloud_ref), so it can only be created now, after the cloud; the IPAM profile lists it
+    # as usable network, and the cloud is given the IPAM profile in the "Update the Linux server cloud with its hosts" task
+    # below (that task describes the whole cloud, so the reference has to be in it, otherwise the update would drop it).
+    - name: The VIP network variables are set
+      ansible.builtin.assert:
+        that:
+          - vip_range_begin is defined and vip_range_begin | length > 0
+          - vip_range_end is defined and vip_range_end | length > 0
+          - vip_subnet is match('^[0-9.]+/[0-9]+$')
+        fail_msg: "site {{ site | default('?') }}: vip_subnet (a.b.c.d/nn), vip_range_begin and vip_range_end go together in the site's vars"
+      when: vip_network_enabled | bool
+
+    - name: Create the VIP network (static IP range for VIPs)
+      vmware.alb.avi_network:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        name: "{{ vip_net_name }}"
+        cloud_ref: "/api/cloud/?name={{ avi_cloud_name }}"
+        vrf_context_ref: "/api/vrfcontext/?name=global&cloud_ref.name={{ avi_cloud_name }}"
+        dhcp_enabled: false
+        exclude_discovered_subnets: false
+        configured_subnets:
+          - prefix:
+              ip_addr:
+                addr: "{{ vip_subnet.split('/')[0] }}"
+                type: V4
+              mask: "{{ vip_subnet.split('/')[1] | int }}"
+            static_ip_ranges:
+              - range:
+                  begin:
+                    addr: "{{ vip_range_begin }}"
+                    type: V4
+                  end:
+                    addr: "{{ vip_range_end }}"
+                    type: V4
+                type: STATIC_IPS_FOR_VIP
+      when: vip_network_enabled | bool
+
+    - name: Create the IPAM profile with the VIP network as usable network
+      vmware.alb.avi_ipamdnsproviderprofile:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        name: "{{ ipam_name }}"
+        type: IPAMDNS_TYPE_INTERNAL
+        allocate_ip_in_vrf: false
+        internal_profile:
+          ttl: 30
+          usable_networks:
+            - nw_ref: "/api/network/?name={{ vip_net_name }}&cloud_ref.name={{ avi_cloud_name }}"
+      when: vip_network_enabled | bool
+
+    # One group per distinct `seg` listed under the site's hosts in the CR.
+    - name: Creating SE group
+      vmware.alb.avi_serviceenginegroup:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        cloud_ref: "/api/cloud/?name={{ avi_cloud_name }}"
+        name: "{{ item }}"
+      loop: "{{ lsc_hosts | map(attribute='seg', default='') | select | unique | list }}"
+      register: avi_seg_results
+
+    - name: Get the uuid of each service engine group
+      ansible.builtin.set_fact:
+        avi_seg_uuids: "{{ dict(avi_seg_results.results | map(attribute='item') | zip(avi_seg_results.results | map(attribute='obj.uuid'))) }}"
+
+    # One entry per host. Every attribute value is a string (the controller answers "Unable to parse
+    # field attr_val in HostAttributes" to an integer or a boolean). A host with a `seg` in the CR also gets
+    # a reference to its service engine group by uuid (hosts without one stay in Default-Group): the
+    # controller rejects the name form (/api/serviceenginegroup/?name=..&cloud_ref.name=..) in a host entry
+    # ("Reference field se_group_uuid contains bad characters"). The list is
+    # built under a name that is not an input variable: extra-vars cannot be overridden by set_fact.
+    - name: Define the SE host list
+      ansible.builtin.set_fact:
+        avi_lsc_se_hosts: >-
+          {{ avi_lsc_se_hosts | default([]) + [{
+               'host_attr': [
+                 {'attr_key': 'CPU', 'attr_val': (se_cpu | default(1)) | string},
+                 {'attr_key': 'MEMORY', 'attr_val': (se_memory_gb | default(2)) | string},
+                 {'attr_key': 'DPDK', 'attr_val': 'false'},
+                 {'attr_key': 'SE_INBAND_MGMT', 'attr_val': 'false'}],
+               'host_ip': {'type': 'V4', 'addr': item.address}} | combine(
+                 {'se_group_ref': '/api/serviceenginegroup/' ~ avi_seg_uuids[item.seg]}
+                 if (item.seg | default('') | length > 0) else {})] }}
+      loop: "{{ lsc_hosts }}"
+      loop_control:
+        label: "{{ item.name }} ({{ item.address }}, {{ item.seg | default('Default-Group', true) }})"
+
+    - name: Update the Linux server cloud with its hosts
+      vmware.alb.avi_cloud:
+        avi_credentials: "{{ avi_credentials }}"
+        name: "{{ avi_cloud_name }}"
+        vtype: CLOUD_LINUXSERVER
+        dhcp_enabled: false
+        prefer_static_routes: false
+        dns_provider_ref: "/api/ipamdnsproviderprofile/?name={{ dns_profile_name | default('dns-avi-lsc') }}"
+        ipam_provider_ref: "{{ ('/api/ipamdnsproviderprofile/?name=' ~ ipam_name) if (vip_network_enabled | bool) else omit }}"
+        linuxserver_configuration:
+          se_sys_disk_size_GB: "{{ se_sys_disk_gb | default(10) | int }}"
+          se_log_disk_size_GB: "{{ se_log_disk_gb | default(5) | int }}"
+          se_inband_mgmt: false
+          hosts: "{{ avi_lsc_se_hosts }}"
+          ssh_user_ref: "/api/cloudconnectoruser/?name={{ lsc_user }}"
+      no_log: true
+
+    # Virtual services on the cloud's service engine groups. Addresses and groups come from the site's vars
+    # in the CR: dns_vip + dns_seg (the DNS virtual service) and web_seg (the HTTP/HTTPS one; its address is auto-allocated from the VIP network's range when vip_subnet is set,
+    # otherwise it is the static web_vip);
+    # The groups are the ones created above from the hosts' `seg`, so use the same names there.
+    - name: The site defines the virtual service addresses and groups
+      ansible.builtin.assert:
+        that:
+          - dns_vip is defined and dns_vip | length > 0
+          - dns_seg is defined and dns_seg | length > 0
+          - (vip_network_enabled | bool) or (web_vip is defined and web_vip | length > 0)
+          - web_seg is defined and web_seg | length > 0
+        fail_msg: "site {{ site | default('?') }}: set dns_vip, dns_seg and web_seg (and web_vip, unless vip_subnet is set: then the web VIP is auto-allocated) in the site's vars in the CR"
+
+    - name: Create vsvip for dns VS - LSC
+      vmware.alb.avi_vsvip:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        name: "vsvip-dns"
+        vip:
+          - auto_allocate_floating_ip: false
+            auto_allocate_ip: false
+            ip_address:
+              type: "V4"
+              addr: "{{ dns_vip }}"
+            vip_id: 1
+            prefix_length: 32
+
+    # The web VIP is taken from the VIP network's static range (auto-allocate, IPAM profile of the cloud) when the site has a
+    # vip_subnet; the DNS VIP above stays static on purpose (the DNS zone delegation points at it). Without vip_subnet the
+    # web VIP is the static web_vip, as before. The allocated address is the one the fqdn record below answers with.
+    - name: Create vsvip for web app (auto-allocated VIP)
+      vmware.alb.avi_vsvip:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        name: "vsvip-web-app"
+        cloud_ref: "/api/cloud/?name={{ avi_cloud_name }}"
+        vip:
+          - vip_id: 1
+            auto_allocate_ip: true
+            auto_allocate_ip_type: V4_ONLY
+            auto_allocate_floating_ip: false
+            ipam_network_subnet:
+              network_ref: "/api/network/?name={{ vip_net_name }}&cloud_ref.name={{ avi_cloud_name }}"
+              subnet:
+                ip_addr:
+                  addr: "{{ vip_subnet.split('/')[0] }}"
+                  type: V4
+                mask: "{{ vip_subnet.split('/')[1] | int }}"
+        dns_info:
+          - fqdn: "{{ 'webapp.' + dns_domain }}"
+            type: "DNS_RECORD_A"
+      when: vip_network_enabled | bool
+
+    - name: Create vsvip for web app (static VIP)
+      vmware.alb.avi_vsvip:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        name: "vsvip-web-app"
+        vip:
+          - auto_allocate_floating_ip: false
+            auto_allocate_ip: false
+            ip_address:
+              type: "V4"
+              addr: "{{ web_vip }}"
+            vip_id: 1
+            prefix_length: 32
+        dns_info:
+          - fqdn: "{{ 'webapp.' + dns_domain }}"
+            type: "DNS_RECORD_A"
+      when: not (vip_network_enabled | bool)
+
+    - name: Create DNS Virtualservice
+      vmware.alb.avi_virtualservice:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        name: "{{ avi_dns_vs_name }}"
+        application_profile_ref: "/api/applicationprofile/?name=System-DNS"
+        network_profile_ref: "/api/networkprofile/?name=System-UDP-Per-Pkt"
+        se_group_ref: "/api/serviceenginegroup/?name={{ dns_seg }}"
+        services:
+          - port: 53
+        vsvip_ref: "/api/vsvip/?name=vsvip-dns"
+        analytics_policy:
+          full_client_logs: "{{ avi_full_client_logs }}"
+
+    # The controller's DNS virtual service (System settings > DNS Virtual Services), added with a PATCH.
+    - name: Update system config with DNS VS
+      vmware.alb.avi_systemconfiguration:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        avi_api_patch_op: add
+        avi_api_update_method: patch
+        dns_virtualservice_refs:
+          - "/api/virtualservice/?name={{ avi_dns_vs_name }}"
+
+    # Answers every HTTP request itself, naming the site (the CR's site name: dc1 or dc2). The API takes the
+    # script as a list of {evt, script} entries, one per event.
+    - name: Create the web app VSDataScriptSet
+      vmware.alb.avi_vsdatascriptset:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        name: "{{ avi_webapp_datascript_name }}"
+        datascript:
+          - evt: VS_DATASCRIPT_EVT_HTTP_REQ
+            script: |
+              -- Event: HTTP Request (HTTP_REQ)
+
+              local status_code = 200
+              local body_content = "This is webapp - {{ site }}"
+
+              local headers = {
+                 content_type = "text/plain",
+                 cache_control = "no-cache"
+              }
+
+              avi.http.response(status_code, headers, body_content)
+
+    - name: Create HTTP Virtualservice
+      vmware.alb.avi_virtualservice:
+        avi_credentials: "{{ avi_credentials | default(omit) }}"
+        api_context: "{{ avi_api_context | default(omit) }}"
+        name: "web-app"
+        application_profile_ref: "/api/applicationprofile/?name=System-Secure-HTTP"
+        ssl_profile_ref: "/api/sslprofile/?name=System-Standard"
+        ssl_key_and_certificate_refs:
+          - "/api/sslkeyandcertificate/?name=System-Default-Cert"
+        services:
+          - port: 80
+            enable_ssl: false
+          - port: 443
+            enable_ssl: true
+        vsvip_ref: "/api/vsvip/?name=vsvip-web-app"
+        vs_datascripts:
+          - index: 1
+            vs_datascript_set_ref: "/api/vsdatascriptset/?name={{ avi_webapp_datascript_name }}"
+        se_group_ref: "/api/serviceenginegroup/?name={{ web_seg }}"
+        analytics_policy:
+          udf_log_throttle: 10
+          metrics_realtime_update:
+            duration: 0
+            enabled: true
+          significant_log_throttle: 0
+          client_insights: NO_INSIGHTS
+          full_client_logs: "{{ avi_full_client_logs }}"
+          all_headers: true
