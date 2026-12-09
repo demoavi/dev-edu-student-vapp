@@ -21,6 +21,9 @@
     lsc_user: "{{ lsc_user_name | default('credsLsc') }}"
     avi_cloud_name: "{{ cloud_name | default('Default-Cloud') }}"
     avi_dns_vs_name: dns
+    # the web virtual service names the rest: its DNS record is <name>.<dns_domain>, its vsvip vsvip-<name>
+    avi_web_vs_name: "{{ web_vs_name | default('web-app') }}"
+    avi_web_vsvip_name: "vsvip-{{ avi_web_vs_name }}"
     avi_webapp_datascript_name: ds-webapp
     # "Non-significant logs" (Analytics > Log settings) of both virtual services: the controller's full_client_logs.
     # Its default is a 30-minute window and a throttle of 10 logs/s; here it stays on (duration 0 = no end) and
@@ -94,13 +97,28 @@
         fail_msg: "site {{ site | default('?') }}: vip_subnet (a.b.c.d/nn), vip_range_begin and vip_range_end go together in the site's vars"
       when: vip_network_enabled | bool
 
+    # The controller does not resolve a name reference with a second condition (cloud_ref.name=...) inside a request body
+    # ("VrfContext object not found!"), so the VRF context of the cloud is looked up here and referred to by its URL.
+    # No VRF context found: the field is left out and the controller picks the cloud's default.
+    - name: Look up the VRF context of the cloud
+      vmware.alb.avi_api_session:
+        avi_credentials: "{{ avi_credentials }}"
+        http_method: get
+        path: vrfcontext
+        params:
+          name: global
+          cloud_ref.name: "{{ avi_cloud_name }}"
+      register: avi_vrf_lookup
+      no_log: true
+      when: vip_network_enabled | bool
+
     - name: Create the VIP network (static IP range for VIPs)
       vmware.alb.avi_network:
         avi_credentials: "{{ avi_credentials | default(omit) }}"
         api_context: "{{ avi_api_context | default(omit) }}"
         name: "{{ vip_net_name }}"
         cloud_ref: "/api/cloud/?name={{ avi_cloud_name }}"
-        vrf_context_ref: "/api/vrfcontext/?name=global&cloud_ref.name={{ avi_cloud_name }}"
+        vrf_context_ref: "{{ ('/api/vrfcontext/' ~ avi_vrf_lookup.obj.results[0].uuid) if (avi_vrf_lookup.obj.results | default([]) | length > 0) else omit }}"
         dhcp_enabled: false
         exclude_discovered_subnets: false
         configured_subnets:
@@ -118,6 +136,7 @@
                     addr: "{{ vip_range_end }}"
                     type: V4
                 type: STATIC_IPS_FOR_VIP
+      register: avi_vip_network
       when: vip_network_enabled | bool
 
     - name: Create the IPAM profile with the VIP network as usable network
@@ -130,7 +149,7 @@
         internal_profile:
           ttl: 30
           usable_networks:
-            - nw_ref: "/api/network/?name={{ vip_net_name }}&cloud_ref.name={{ avi_cloud_name }}"
+            - nw_ref: "/api/network/{{ avi_vip_network.obj.uuid }}"
       when: vip_network_enabled | bool
 
     # One group per distinct `seg` listed under the site's hosts in the CR.
@@ -220,7 +239,7 @@
       vmware.alb.avi_vsvip:
         avi_credentials: "{{ avi_credentials | default(omit) }}"
         api_context: "{{ avi_api_context | default(omit) }}"
-        name: "vsvip-web-app"
+        name: "{{ avi_web_vsvip_name }}"
         cloud_ref: "/api/cloud/?name={{ avi_cloud_name }}"
         vip:
           - vip_id: 1
@@ -228,14 +247,14 @@
             auto_allocate_ip_type: V4_ONLY
             auto_allocate_floating_ip: false
             ipam_network_subnet:
-              network_ref: "/api/network/?name={{ vip_net_name }}&cloud_ref.name={{ avi_cloud_name }}"
+              network_ref: "/api/network/{{ avi_vip_network.obj.uuid }}"
               subnet:
                 ip_addr:
                   addr: "{{ vip_subnet.split('/')[0] }}"
                   type: V4
                 mask: "{{ vip_subnet.split('/')[1] | int }}"
         dns_info:
-          - fqdn: "{{ 'webapp.' + dns_domain }}"
+          - fqdn: "{{ avi_web_vs_name + '.' + dns_domain }}"
             type: "DNS_RECORD_A"
       when: vip_network_enabled | bool
 
@@ -243,7 +262,7 @@
       vmware.alb.avi_vsvip:
         avi_credentials: "{{ avi_credentials | default(omit) }}"
         api_context: "{{ avi_api_context | default(omit) }}"
-        name: "vsvip-web-app"
+        name: "{{ avi_web_vsvip_name }}"
         vip:
           - auto_allocate_floating_ip: false
             auto_allocate_ip: false
@@ -253,7 +272,7 @@
             vip_id: 1
             prefix_length: 32
         dns_info:
-          - fqdn: "{{ 'webapp.' + dns_domain }}"
+          - fqdn: "{{ avi_web_vs_name + '.' + dns_domain }}"
             type: "DNS_RECORD_A"
       when: not (vip_network_enabled | bool)
 
@@ -307,7 +326,7 @@
       vmware.alb.avi_virtualservice:
         avi_credentials: "{{ avi_credentials | default(omit) }}"
         api_context: "{{ avi_api_context | default(omit) }}"
-        name: "web-app"
+        name: "{{ avi_web_vs_name }}"
         application_profile_ref: "/api/applicationprofile/?name=System-Secure-HTTP"
         ssl_profile_ref: "/api/sslprofile/?name=System-Standard"
         ssl_key_and_certificate_refs:
@@ -317,7 +336,7 @@
             enable_ssl: false
           - port: 443
             enable_ssl: true
-        vsvip_ref: "/api/vsvip/?name=vsvip-web-app"
+        vsvip_ref: "/api/vsvip/?name={{ avi_web_vsvip_name }}"
         vs_datascripts:
           - index: 1
             vs_datascript_set_ref: "/api/vsdatascriptset/?name={{ avi_webapp_datascript_name }}"
