@@ -321,6 +321,7 @@
         name: "{{ avi_web_pool_name }}"
         cloud_ref: "/api/cloud/?name={{ avi_cloud_name }}"
         default_server_port: "{{ avi_web_pool_port | int }}"
+        lb_algorithm: "{{ web_pool_lb_algorithm | default('LB_ALGORITHM_ROUND_ROBIN') }}"
         health_monitor_refs:
           - "/api/healthmonitor/?name=System-HTTP"
         servers: "{{ avi_web_pool_servers }}"
