@@ -1,0 +1,16 @@
+# AKO L7Rule: WAF policy + full client logs. System-WAF-Policy must exist on the controller (WAF licence/policy).
+apiVersion: ako.vmware.com/v1alpha2
+kind: L7Rule
+metadata:
+  name: l7-rule1
+  namespace: default
+spec:
+  wafPolicy:
+    kind: AviRef
+    name: System-WAF-Policy
+  analyticsPolicy:
+    fullClientLogs:
+      enabled: true
+      throttle: HIGH
+      duration: 0
+    logAllHeaders: true
