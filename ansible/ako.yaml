@@ -4,7 +4,7 @@
 #   ~/ako/values.yaml        AKO values (from ako/values.yaml.j2) for this site's Linux server cloud; 0600 (holds the controller password)
 #   ~/ako/gateway-demo.yaml  Deployment + Service + Gateway + HTTPRoute to try it (from ako/gateway-demo.yaml.j2)
 #   ~/lab/*.yaml             lab resources to apply by hand with kubectl (every k8s-lab/*.j2, rendered with the site's variables)
-#   ~/lab/images/*.tar.gz    the busybox-v1/2/3 images (k8s-lab/images), for a manual: sudo ctr -n k8s.io images import <file> on the workers
+#   ~/lab/images/*.tar.gz    the busybox-v1/2/3 images (k8s-lab/images); also imported into containerd on every worker by this playbook
 # It installs nothing and runs no helm; the first lines of values.yaml give the commands. Needs the cluster (k8s.yaml) and, to be
 # useful, the site's cloud (avi-lsc-cloud.yaml or cloud-lsc.sh), so list it after both. Only does something on a site with k8s_nodes.
 # Variables (site or shared vars, the same ones the other playbooks use): controller, avi_version, avi_username,
@@ -84,6 +84,20 @@
         ako_files_dir: "{{ filesdir.path }}"
       no_log: true
 
+    # The workers too (k8s_nodes[1:]): the busybox images are imported into their containerd (the lab Deployments use imagePullPolicy Never).
+    - name: The worker nodes as hosts
+      ansible.builtin.add_host:
+        name: "{{ item.name }}"
+        groups: ako_workers
+        ansible_host: "{{ item.address }}"
+        ansible_user: "{{ lsc_ssh_user | default('ubuntu') }}"
+        ansible_ssh_private_key_file: "{{ keyfile.path }}"
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+      loop: "{{ nodes[1:] }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
 - hosts: ako_node
   gather_facts: false
   tasks:
@@ -131,6 +145,44 @@
         dest: "/home/{{ ansible_user }}/lab/images/{{ item | basename }}"
         mode: "0644"
       loop: "{{ lookup('ansible.builtin.fileglob', playbook_dir ~ '/../k8s-lab/images/*.tar.gz', wantlist=True) }}"
+
+# The busybox images (k8s-lab/images) are not in the bootstrap ISO, so k8s.sh does not import them: do it here, on every worker.
+# Importing again is harmless; a failure is a warning only (the Deployments then wait for the image).
+- hosts: ako_workers
+  gather_facts: false
+  tasks:
+    - name: Directory for the image archives
+      ansible.builtin.file:
+        path: "/tmp/lab-images"
+        state: directory
+        mode: "0755"
+
+    - name: Image archives
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "/tmp/lab-images/{{ item | basename }}"
+        mode: "0644"
+      loop: "{{ lookup('ansible.builtin.fileglob', playbook_dir ~ '/../k8s-lab/images/*.tar.gz', wantlist=True) }}"
+
+    - name: Import into containerd (namespace k8s.io)
+      ansible.builtin.shell: "sudo ctr -n k8s.io images import - < /tmp/lab-images/{{ item | basename }}"
+      loop: "{{ lookup('ansible.builtin.fileglob', playbook_dir ~ '/../k8s-lab/images/*.tar.gz', wantlist=True) }}"
+      register: image_import
+      changed_when: true
+      failed_when: false
+
+    - name: Warn about an image that could not be imported
+      ansible.builtin.debug:
+        msg: "WARNING: could not import {{ item.item | basename }} on {{ inventory_hostname }}: {{ item.stderr | default('') }}"
+      loop: "{{ image_import.results }}"
+      loop_control:
+        label: "{{ item.item | basename }}"
+      when: item.rc | default(1) != 0
+
+    - name: Remove the archives
+      ansible.builtin.file:
+        path: "/tmp/lab-images"
+        state: absent
 
 - hosts: localhost
   gather_facts: false
