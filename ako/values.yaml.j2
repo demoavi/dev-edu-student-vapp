@@ -6,7 +6,7 @@
 #   helm install ako {{ ako_helm_url | default('oci://projects.packages.broadcom.com/ako/helm-charts/ako') }} --version {{ ako_version | default('2.1.4') }} \
 #     -f ~/ako/values.yaml --namespace avi-system --create-namespace --wait --timeout 10m
 #   kubectl -n avi-system wait --for=condition=Ready pod/ako-0 --timeout=300s
-# Then try ~/ako/gateway-demo.yaml (Deployment + Service + Gateway + HTTPRoute).
+# Then try the resources in ~/lab/ (kubectl apply -f ~/lab/<file>).
 
 featureGates:
   GatewayAPI: true            # Gateway + HTTPRoute (GatewayClass avi-lb); Ingress / Service type LoadBalancer work as well

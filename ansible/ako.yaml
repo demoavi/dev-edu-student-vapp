@@ -2,7 +2,6 @@
 # needs: none
 # Leaves everything ready on the site's first Kubernetes node (the control plane, k8s_nodes[0]) to onboard AKO by hand with helm:
 #   ~/ako/values.yaml        AKO values (from ako/values.yaml.j2) for this site's Linux server cloud; 0600 (holds the controller password)
-#   ~/ako/gateway-demo.yaml  Deployment + Service + Gateway + HTTPRoute to try it (from ako/gateway-demo.yaml.j2)
 #   ~/lab/*.yaml             lab resources to apply by hand with kubectl (every k8s-lab/*.j2, rendered with the site's variables)
 #   ~/lab/images/*.tar.gz    the busybox-v1/2/3 images (k8s-lab/images); also imported into containerd on every worker by this playbook
 # It installs nothing and runs no helm; the first lines of values.yaml give the commands. Needs the cluster (k8s.yaml) and, to be
@@ -59,12 +58,6 @@
         mode: "0600"
       no_log: true
 
-    - name: Render the Gateway API demo (Deployment, Service, Gateway, HTTPRoute)
-      ansible.builtin.template:
-        src: "{{ playbook_dir }}/../ako/gateway-demo.yaml.j2"
-        dest: "{{ filesdir.path }}/gateway-demo.yaml"
-        mode: "0644"
-
     - name: Render the lab resources (k8s-lab/*.j2)
       ansible.builtin.template:
         src: "{{ item }}"
@@ -113,12 +106,6 @@
         dest: "/home/{{ ansible_user }}/ako/values.yaml"
         mode: "0600"
       no_log: true
-
-    - name: Gateway API demo
-      ansible.builtin.copy:
-        src: "{{ ako_files_dir }}/gateway-demo.yaml"
-        dest: "/home/{{ ansible_user }}/ako/gateway-demo.yaml"
-        mode: "0644"
 
     - name: Directory for the lab resources
       ansible.builtin.file:
