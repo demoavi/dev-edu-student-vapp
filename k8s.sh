@@ -15,6 +15,8 @@
 #   K8S_VERSION      default v1.34.12   (one the AKO of the shared vApp supports: 1.29-1.34)
 #   K8S_ANTREA_VERSION  default v2.7.0
 #   K8S_HELM_VERSION    default v3.19.0 (helm is installed on the control plane, for the AKO onboarding by hand; an existing helm is left alone)
+#   K8S_TLS_DOMAIN   when set (dc1.avi.net): a self-signed certificate for *.<domain> is stored as the TLS secret K8S_TLS_SECRET (default cert01)
+#                    in the default namespace, for HTTPS listeners of Gateways (ansible/k8s.yaml passes dns_domain); an existing secret is left alone
 #   K8S_POD_CIDR     default 10.244.0.0/16        K8S_SERVICE_CIDR   default 10.112.0.0/16   (must not overlap the lab networks)
 #   K8S_WORK_DIR     logs of the node steps, default /var/lib/avi-playbooks/k8s
 #   K8S_IMAGE_GLOB   image archives imported into containerd on every worker before the manifests (default /home/ubuntu/*.tar.gz)
@@ -271,6 +273,48 @@ tar -xzf "${tmp}/${tar_name}" -C "${tmp}"
 install -m 0755 "${tmp}/linux-amd64/helm" /usr/local/bin/helm
 helm version --short
 HELM_EOF
+fi
+
+# 11. comfort on the control plane: alias k=kubectl with the bash completion, in ~/.bashrc of the SSH user (once: the marker line
+# guards a re-run). Takes effect in the next login shell, or after: source ~/.bashrc. Not fatal.
+if node_ssh_in "${CP_IP}" "bash -s" > "${WORK_DIR}/kubectl-alias.log" 2>&1 <<'ALIAS_EOF'
+set -euo pipefail
+if ! grep -q '# k8s.sh: kubectl alias' "${HOME}/.bashrc"; then
+  cat >> "${HOME}/.bashrc" <<'RC_EOF'
+
+# k8s.sh: kubectl alias and completion
+source <(kubectl completion bash)
+alias k=kubectl
+complete -o default -F __start_kubectl k
+RC_EOF
+fi
+ALIAS_EOF
+then
+  log "alias k=kubectl and kubectl completion set in ~/.bashrc on ${CP_NAME}"
+else
+  log "WARNING: could not set the kubectl alias on ${CP_NAME} (see ${WORK_DIR}/kubectl-alias.log)"
+fi
+
+# 12. TLS secret for the HTTPS listeners (K8S_TLS_DOMAIN set): self-signed certificate for *.<domain>, 365 days, stored as the
+# kubernetes.io/tls secret cert01 in the default namespace. Created once (an existing secret, e.g. a real certificate, is kept);
+# the key never leaves the node (temporary files removed). Not fatal.
+if [[ -n "${K8S_TLS_DOMAIN:-}" ]]; then
+  if node_ssh_in "${CP_IP}" "bash -s -- ${K8S_TLS_DOMAIN} ${K8S_TLS_SECRET:-cert01}" > "${WORK_DIR}/tls-secret.log" 2>&1 <<'TLS_EOF'
+set -euo pipefail
+domain="$1"; secret="$2"; kc="sudo kubectl --kubeconfig /etc/kubernetes/admin.conf"
+if ${kc} get secret "${secret}" -n default > /dev/null 2>&1; then echo "secret ${secret} exists"; exit 0; fi
+tmp="$(mktemp -d)"; trap 'rm -rf "${tmp}"' EXIT
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout "${tmp}/tls.key" -out "${tmp}/tls.crt" \
+  -subj "/CN=*.${domain}" \
+  -addext "subjectAltName=DNS:*.${domain},DNS:${domain}"
+${kc} create secret tls "${secret}" --cert="${tmp}/tls.crt" --key="${tmp}/tls.key" -n default
+TLS_EOF
+  then
+    log "TLS secret ${K8S_TLS_SECRET:-cert01} (*.${K8S_TLS_DOMAIN}) ready in the default namespace: $(tail -1 "${WORK_DIR}/tls-secret.log")"
+  else
+    log "WARNING: could not create the TLS secret ${K8S_TLS_SECRET:-cert01} (see ${WORK_DIR}/tls-secret.log); the HTTPS listeners need it"
+  fi
 fi
 
 log "all ${TOTAL} nodes Ready:"
