@@ -14,6 +14,7 @@
 #   K8S_SSH_USER     default ubuntu
 #   K8S_VERSION      default v1.34.12   (one the AKO of the shared vApp supports: 1.29-1.34)
 #   K8S_ANTREA_VERSION  default v2.7.0
+#   K8S_HELM_VERSION    default v3.19.0 (helm is installed on the control plane, for the AKO onboarding by hand; an existing helm is left alone)
 #   K8S_POD_CIDR     default 10.244.0.0/16        K8S_SERVICE_CIDR   default 10.112.0.0/16   (must not overlap the lab networks)
 #   K8S_WORK_DIR     logs of the node steps, default /var/lib/avi-playbooks/k8s
 #   K8S_IMAGE_GLOB   image archives imported into containerd on every worker before the manifests (default /home/ubuntu/*.tar.gz)
@@ -42,6 +43,7 @@ die() {
 SSH_USER="${K8S_SSH_USER:-ubuntu}"
 K8S_VERSION="${K8S_VERSION:-v1.34.12}"
 K8S_ANTREA_VERSION="${K8S_ANTREA_VERSION:-v2.7.0}"
+K8S_HELM_VERSION="${K8S_HELM_VERSION:-v3.19.0}"
 K8S_POD_CIDR="${K8S_POD_CIDR:-10.244.0.0/16}"
 K8S_SERVICE_CIDR="${K8S_SERVICE_CIDR:-10.112.0.0/16}"
 SSH_RETRIES="${K8S_SSH_RETRIES:-360}"
@@ -250,6 +252,26 @@ for manifest in "${MANIFEST_DIR}"/*.yaml; do
     log "WARNING: kubectl apply of $(basename "${manifest}") failed (see ${WORK_DIR}/apply-$(basename "${manifest}").log)"
   fi
 done
+
+# 10. helm on the control plane (the AKO onboarding is done by hand with helm there, see ansible/ako.yaml). An existing helm is left
+# alone, whatever its version. The tarball comes from get.helm.sh and is checked against its published sha256. Not fatal.
+if node_ssh "${CP_IP}" "command -v helm > /dev/null" > /dev/null 2>&1; then
+  log "helm already on ${CP_NAME}: $(node_ssh "${CP_IP}" "helm version --short" 2> /dev/null)"
+else
+  node_ssh_in "${CP_IP}" "sudo bash -s -- ${K8S_HELM_VERSION}" > "${WORK_DIR}/helm-install.log" 2>&1 <<'HELM_EOF' \
+    && log "helm ${K8S_HELM_VERSION} installed on ${CP_NAME}" \
+    || log "WARNING: could not install helm on ${CP_NAME} (see ${WORK_DIR}/helm-install.log); install it by hand: https://helm.sh/docs/intro/install/"
+set -euo pipefail
+v="$1"; tmp="$(mktemp -d)"; trap 'rm -rf "${tmp}"' EXIT
+tar_name="helm-${v}-linux-amd64.tar.gz"
+curl -fsSL --retry 5 --retry-delay 5 -o "${tmp}/${tar_name}" "https://get.helm.sh/${tar_name}"
+curl -fsSL --retry 5 --retry-delay 5 -o "${tmp}/${tar_name}.sha256sum" "https://get.helm.sh/${tar_name}.sha256sum"
+( cd "${tmp}" && sha256sum -c "${tar_name}.sha256sum" )
+tar -xzf "${tmp}/${tar_name}" -C "${tmp}"
+install -m 0755 "${tmp}/linux-amd64/helm" /usr/local/bin/helm
+helm version --short
+HELM_EOF
+fi
 
 log "all ${TOTAL} nodes Ready:"
 kc get nodes -o wide 2>&1 | sed 's/^/    /'

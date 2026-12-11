@@ -1,0 +1,110 @@
+---
+# needs: none
+# Leaves everything ready on the site's first Kubernetes node (the control plane, k8s_nodes[0]) to onboard AKO by hand with helm:
+#   ~/ako/values.yaml        AKO values (from ako/values.yaml.j2) for this site's Linux server cloud; 0600 (holds the controller password)
+#   ~/ako/gateway-demo.yaml  Deployment + Service + Gateway + HTTPRoute to try it (from ako/gateway-demo.yaml.j2)
+# It installs nothing and runs no helm; the first lines of values.yaml give the commands. Needs the cluster (k8s.yaml) and, to be
+# useful, the site's cloud (avi-lsc-cloud.yaml or cloud-lsc.sh), so list it after both. Only does something on a site with k8s_nodes.
+# Variables (site or shared vars, the same ones the other playbooks use): controller, avi_version, avi_username,
+#   avi_password, cloud_name (Default-Cloud), vip_subnet (required), vip_network_name (net-vip), web_seg or ako_se_group (the SE group
+#   AKO uses), dns_domain, lsc_private_key, lsc_ssh_user (ubuntu), ako_version (2.1.4), ako_helm_url, ako_gateway_api_version (v1.2.0),
+#   ako_cluster_name (<site>-k8s).
+# Re-runnable: it only rewrites the two files. NOT TESTED on a real deployment (the templates are checked by rendering them).
+- hosts: localhost
+  gather_facts: false
+  vars:
+    nodes: "{{ k8s_nodes | default([]) }}"
+  tasks:
+    - name: Nothing to do for this site (no k8s_nodes)
+      ansible.builtin.meta: end_play
+      when: nodes | length == 0
+
+    - name: All required variables are set
+      ansible.builtin.assert:
+        that:
+          - lsc_private_key is defined and lsc_private_key | length > 0 and lsc_private_key is not match('^<.*>$')
+          - controller is defined and avi_version is defined and avi_password is defined
+          - vip_subnet is defined and vip_subnet | length > 0
+          - (ako_se_group | default(web_seg | default(''))) | length > 0
+          - dns_domain is defined and dns_domain | length > 0
+        fail_msg: "site {{ site | default('?') }}: ako.yaml needs controller, avi_version, avi_password, vip_subnet, dns_domain, web_seg (or ako_se_group) and lsc_private_key"
+      no_log: true
+
+    - name: Temporary key file (removed at the end)
+      ansible.builtin.tempfile:
+        state: file
+        prefix: ako-key-
+      register: keyfile
+
+    - name: Write the key
+      ansible.builtin.copy:
+        content: "{{ lsc_private_key | trim }}\n"
+        dest: "{{ keyfile.path }}"
+        mode: "0600"
+      no_log: true
+
+    # Both files are rendered here (all the site's variables are known on this side) into a private temp directory...
+    - name: Temporary directory for the rendered files (removed at the end)
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: ako-files-
+      register: filesdir
+
+    - name: Render the AKO values (holds the controller password)
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../ako/values.yaml.j2"
+        dest: "{{ filesdir.path }}/values.yaml"
+        mode: "0600"
+      no_log: true
+
+    - name: Render the Gateway API demo (Deployment, Service, Gateway, HTTPRoute)
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../ako/gateway-demo.yaml.j2"
+        dest: "{{ filesdir.path }}/gateway-demo.yaml"
+        mode: "0644"
+
+    # ...and the control-plane node becomes a host of this run, so the files go there with the copy module.
+    - name: The control-plane node as a host
+      ansible.builtin.add_host:
+        name: "{{ nodes[0].name }}"
+        groups: ako_node
+        ansible_host: "{{ nodes[0].address }}"
+        ansible_user: "{{ lsc_ssh_user | default('ubuntu') }}"
+        ansible_ssh_private_key_file: "{{ keyfile.path }}"
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+        ako_files_dir: "{{ filesdir.path }}"
+      no_log: true
+
+- hosts: ako_node
+  gather_facts: false
+  tasks:
+    - name: Directory for the AKO files
+      ansible.builtin.file:
+        path: "/home/{{ ansible_user }}/ako"
+        state: directory
+        mode: "0755"
+
+    - name: AKO values (holds the controller password)
+      ansible.builtin.copy:
+        src: "{{ ako_files_dir }}/values.yaml"
+        dest: "/home/{{ ansible_user }}/ako/values.yaml"
+        mode: "0600"
+      no_log: true
+
+    - name: Gateway API demo
+      ansible.builtin.copy:
+        src: "{{ ako_files_dir }}/gateway-demo.yaml"
+        dest: "/home/{{ ansible_user }}/ako/gateway-demo.yaml"
+        mode: "0644"
+
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Remove the temporary files and the key
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ filesdir.path | default('') }}"
+        - "{{ keyfile.path | default('') }}"
+      when: item | length > 0
