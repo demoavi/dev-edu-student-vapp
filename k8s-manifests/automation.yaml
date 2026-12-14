@@ -1,26 +1,18 @@
-# Automation toolbox for the students: one pod, they log in with
-#   k exec -it deploy/automation -- /bin/bash
-# (a Deployment pod name carries a random suffix; deploy/automation always finds the current pod).
+# Automation toolbox for the students: one pod with a fixed name, they log in with
+#   k exec -it pod-automation -- /bin/bash
+# A bare Pod (not a Deployment) keeps the name pod-automation; the kubelet restarts the container if it stops, but the pod is
+# not rescheduled when its node is lost (kubectl apply -f again recreates it).
 # The command keeps the container alive for the shell sessions, whatever the image would run by default.
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: v1
+kind: Pod
 metadata:
-  name: automation
+  name: pod-automation
   labels:
     app: automation
 spec:
-  replicas: 1
-  selector:
-    matchLabels:
-      app: automation
-  template:
-    metadata:
-      labels:
-        app: automation
-    spec:
-      containers:
-        - name: automation
-          image: tacobayle/edu-automation:1.0
-          command: ["sleep", "infinity"]
-          stdin: true
-          tty: true
+  containers:
+    - name: automation
+      image: tacobayle/edu-automation:1.1
+      command: ["sleep", "infinity"]
+      stdin: true
+      tty: true

@@ -246,7 +246,7 @@ done
 
 # 9. manifests: every *.yaml of K8S_MANIFEST_DIR is applied on the cluster (kubectl apply, so a re-run only updates).
 # Runs after the worker label on purpose: dev-lab-web.yaml selects node-role.kubernetes.io/worker. Also applies automation.yaml
-# (Deployment "automation", 1 replica: students log in with `k exec -it deploy/automation -- /bin/bash`). Not fatal.
+# (Pod "pod-automation", fixed name: students log in with `k exec -it pod-automation -- /bin/bash`). Not fatal.
 for manifest in "${MANIFEST_DIR}"/*.yaml; do
   [ -f "${manifest}" ] || continue
   if node_ssh_in "${CP_IP}" "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f -" < "${manifest}" > "${WORK_DIR}/apply-$(basename "${manifest}").log" 2>&1; then
