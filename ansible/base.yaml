@@ -6,7 +6,7 @@
 # (4) set the configuration backup passphrase (the admin password), (5) set the controller's API idle
 # timeout to 240 (controller_api_idle_timeout to change it), (6) turn off the controller's SSL profile
 # and license fault alerts (inventory fault config), (7) create the two admin users ansible and terraform
-# (same password as admin, avi_password; superuser with the System-Admin role on every tenant).
+# (same password as admin, avi_password; superusers).
 # Derived from dev-avi-edu's build/ansible/sa/sa.yaml. Variables come from ../run.sh through an
 # extra-vars file built from the CR's `ansible` block: controller and avi_version are derived from
 # the controller VM, the rest (avi_username, avi_password, avi_old_password, lsc_private_key) are given
@@ -151,7 +151,7 @@
         api_idle_timeout: "{{ controller_api_idle_timeout | default(240) | int }}"
       no_log: true
 
-    # Two more admin users for the automation (superuser + System-Admin role on every tenant), the same password as admin.
+    # Two more admin users for the automation (superuser), the same password as admin.
     # obj_username / obj_password are the user's own fields (username / password of this module are the connection login).
     # The password is sent at every run (the controller does not return it, so the module cannot compare it): re-running resets it
     # to avi_password, which is what we want here.
@@ -166,10 +166,6 @@
         is_active: true
         is_superuser: true
         default_tenant_ref: "/api/tenant?name=admin"
-        access:
-          - role_ref: "/api/role?name=System-Admin"
-            tenant_ref: "/api/tenant?name=admin"
-            all_tenants: true
       no_log: true
 
     - name: Create the admin user terraform
@@ -183,10 +179,6 @@
         is_active: true
         is_superuser: true
         default_tenant_ref: "/api/tenant?name=admin"
-        access:
-          - role_ref: "/api/role?name=System-Admin"
-            tenant_ref: "/api/tenant?name=admin"
-            all_tenants: true
       no_log: true
 
     - name: Turn off the SSL profile and license faults (inventory fault config)
