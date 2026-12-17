@@ -55,6 +55,7 @@
             K8S_ANTREA_VERSION: "{{ k8s_antrea_version | default('v2.7.0') }}"
             K8S_HELM_VERSION: "{{ k8s_helm_version | default('v3.19.0') }}"
             K8S_TLS_DOMAIN: "{{ dns_domain | default('') }}"
+            K8S_LDAP_PASSWORD: "{{ ldap_password | default('') }}"
             K8S_POD_CIDR: "{{ k8s_pod_cidr | default('10.244.0.0/16') }}"
             K8S_SERVICE_CIDR: "{{ k8s_service_cidr | default('10.112.0.0/16') }}"
             DRY_RUN: "{{ '1' if (k8s_dry_run | default(false) | bool) else '' }}"

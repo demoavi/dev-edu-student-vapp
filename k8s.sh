@@ -17,6 +17,7 @@
 #   K8S_HELM_VERSION    default v3.19.0 (helm is installed on the control plane, for the AKO onboarding by hand; an existing helm is left alone)
 #   K8S_TLS_DOMAIN   when set (dc1.avi.net): a self-signed certificate for *.<domain> is stored as the TLS secret K8S_TLS_SECRET (default cert01)
 #                    in the default namespace, for HTTPS listeners of Gateways (ansible/k8s.yaml passes dns_domain); an existing secret is left alone
+#   K8S_LDAP_PASSWORD  when set (shared.ldap_password): the Secret lldap-credentials is created and k8s-manifests/lldap.yaml applied (LLDAP, NodePorts 30389 LDAP / 30170 UI)
 #   K8S_POD_CIDR     default 10.244.0.0/16        K8S_SERVICE_CIDR   default 10.112.0.0/16   (must not overlap the lab networks)
 #   K8S_WORK_DIR     logs of the node steps, default /var/lib/avi-playbooks/k8s
 #   K8S_IMAGE_GLOB   image archives imported into containerd on every worker before the manifests (default /home/ubuntu/*.tar.gz)
@@ -247,8 +248,33 @@ done
 # 9. manifests: every *.yaml of K8S_MANIFEST_DIR is applied on the cluster (kubectl apply, so a re-run only updates).
 # Runs after the worker label on purpose: dev-lab-web.yaml selects node-role.kubernetes.io/worker. Also applies automation.yaml
 # (Pod "pod-automation", fixed name: students log in with `k exec -it pod-automation -- /bin/bash`). Not fatal.
+# lldap.yaml (LDAP server for the Avi remote authentication exercise) needs the Secret lldap-credentials: it is created here from
+# K8S_LDAP_PASSWORD (ansible/k8s.yaml passes the CR's shared.ldap_password) together with a random JWT secret / key seed, once
+# (an existing Secret is kept, delete it to change the password). The password goes to the node on stdin, never on a command line.
+# Without K8S_LDAP_PASSWORD lldap.yaml is not applied. Not fatal.
+LDAP_READY=0
+if [[ -n "${K8S_LDAP_PASSWORD:-}" ]]; then
+  if { printf 'LDAP_PASS=%q\n' "${K8S_LDAP_PASSWORD}"; cat <<'LDAP_EOF'
+set -euo pipefail
+kc="sudo kubectl --kubeconfig /etc/kubernetes/admin.conf"
+if ${kc} get secret lldap-credentials -n default > /dev/null 2>&1; then echo "secret lldap-credentials exists"; exit 0; fi
+jwt="$(openssl rand -hex 32)"
+${kc} create secret generic lldap-credentials -n default \
+  --from-literal=LLDAP_LDAP_USER_PASS="${LDAP_PASS}" --from-literal=LLDAP_JWT_SECRET="${jwt}" --from-literal=LLDAP_KEY_SEED="${jwt}"
+LDAP_EOF
+  } | node_ssh_in "${CP_IP}" "bash -s" > "${WORK_DIR}/lldap-secret.log" 2>&1; then
+    LDAP_READY=1
+    log "LDAP secret lldap-credentials ready in the default namespace: $(tail -1 "${WORK_DIR}/lldap-secret.log")"
+  else
+    log "WARNING: could not create the secret lldap-credentials (see ${WORK_DIR}/lldap-secret.log), lldap.yaml is not applied"
+  fi
+else
+  log "no K8S_LDAP_PASSWORD (shared.ldap_password in the CR): lldap.yaml is not applied"
+fi
+
 for manifest in "${MANIFEST_DIR}"/*.yaml; do
   [ -f "${manifest}" ] || continue
+  [[ "$(basename "${manifest}")" == lldap.yaml && "${LDAP_READY}" != 1 ]] && continue
   if node_ssh_in "${CP_IP}" "sudo kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f -" < "${manifest}" > "${WORK_DIR}/apply-$(basename "${manifest}").log" 2>&1; then
     log "applied $(basename "${manifest}")"
   else

@@ -1,0 +1,48 @@
+# LLDAP: a small LDAP server with a web UI, for the Avi remote authentication exercise (the students add a user in the UI and log in
+# to the Avi UI with it; the Avi authentication profile and role mapping are done by hand).
+# Applied by k8s.sh only when the CR has shared.ldap_password: k8s.sh creates the Secret lldap-credentials (admin password,
+# JWT secret, key seed) first, so no secret value is in this file.
+#   LDAP  <any node>:30389   bind DN uid=admin,ou=people,dc=dc1,dc=avi,dc=net   base DN dc=dc1,dc=avi,dc=net
+#   UI    http://<any node>:30170   user admin
+# The data is an emptyDir: users and groups are lost when the pod restarts.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lldap
+  labels: {app: lldap}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: lldap}
+  template:
+    metadata:
+      labels: {app: lldap}
+    spec:
+      nodeSelector:
+        node-role.kubernetes.io/worker: ""
+      containers:
+        - name: lldap
+          image: lldap/lldap:v0.6.4
+          envFrom:
+            - secretRef: {name: lldap-credentials}
+          env:
+            - {name: LLDAP_LDAP_BASE_DN, value: "dc=dc1,dc=avi,dc=net"}
+          ports:
+            - {name: ldap, containerPort: 3890}
+            - {name: http, containerPort: 17170}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+      volumes:
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lldap
+spec:
+  type: NodePort
+  selector: {app: lldap}
+  ports:
+    - {name: ldap, port: 3890, targetPort: ldap, nodePort: 30389}
+    - {name: http, port: 17170, targetPort: http, nodePort: 30170}
