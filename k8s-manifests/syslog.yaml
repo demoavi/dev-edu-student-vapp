@@ -1,0 +1,77 @@
+# Syslog receiver for the Avi controller exercise (Operations > Notifications > Syslog). syslog-ng listens on UDP and TCP 514 and writes
+# every message it gets to stdout, so the students read them with: kubectl logs -f deploy/syslog
+# The controller is outside the cluster, so the Service is a NodePort: send to any k8s node IP, port 30514 (UDP or TCP).
+# (busybox syslogd cannot receive from the network, it only reads /dev/log, so it is not used.)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: syslog-ng-conf
+data:
+  syslog-ng.conf: |
+    @version: 4.13
+    source s_net {
+      network(transport("udp") port(514));
+      network(transport("tcp") port(514));
+    };
+    destination d_stdout {
+      file("/dev/stdout" template("${ISODATE} ${SOURCEIP} ${HOST} ${PROGRAM}[${PID}]: ${MESSAGE}\n"));
+    };
+    log { source(s_net); destination(d_stdout); };
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: syslog
+  labels:
+    app: syslog
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: syslog
+  template:
+    metadata:
+      labels:
+        app: syslog
+    spec:
+      containers:
+        - name: syslog
+          image: balabit/syslog-ng:4.13.1
+          args: ["-F", "--no-caps"]
+          ports:
+            - name: syslog-udp
+              containerPort: 514
+              protocol: UDP
+            - name: syslog-tcp
+              containerPort: 514
+              protocol: TCP
+          volumeMounts:
+            - name: conf
+              mountPath: /etc/syslog-ng/syslog-ng.conf
+              subPath: syslog-ng.conf
+      volumes:
+        - name: conf
+          configMap:
+            name: syslog-ng-conf
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: syslog
+  labels:
+    app: syslog
+spec:
+  type: NodePort
+  selector:
+    app: syslog
+  ports:
+    - name: syslog-udp
+      protocol: UDP
+      port: 514
+      targetPort: syslog-udp
+      nodePort: 30514
+    - name: syslog-tcp
+      protocol: TCP
+      port: 514
+      targetPort: syslog-tcp
+      nodePort: 30514

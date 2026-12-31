@@ -252,6 +252,8 @@ done
 # K8S_LDAP_PASSWORD (ansible/k8s.yaml passes the CR's shared.ldap_password) together with a random JWT secret / key seed, once
 # (an existing Secret is kept, delete it to change the password). The password goes to the node on stdin, never on a command line.
 # Without K8S_LDAP_PASSWORD lldap.yaml is not applied. Not fatal.
+# syslog.yaml (syslog receiver for the Avi syslog exercise: syslog-ng, NodePort 30514 UDP+TCP, read with `k logs -f deploy/syslog`) needs
+# nothing else; its image (balabit/syslog-ng, pinned tag) is pulled from Docker Hub by the node that runs it.
 LDAP_READY=0
 if [[ -n "${K8S_LDAP_PASSWORD:-}" ]]; then
   if { printf 'LDAP_PASS=%q\n' "${K8S_LDAP_PASSWORD}"; cat <<'LDAP_EOF'
