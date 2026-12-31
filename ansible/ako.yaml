@@ -8,13 +8,17 @@
 # useful, the site's cloud (avi-lsc-cloud.yaml or cloud-lsc.sh), so list it after both. Only does something on a site with k8s_nodes.
 # Variables (site or shared vars, the same ones the other playbooks use): controller, avi_version, avi_username,
 #   avi_password, cloud_name (Default-Cloud), vip_subnet (required), vip_network_name (net-vip), web_seg or ako_se_group (the SE group
-#   AKO uses), dns_domain, lsc_private_key, lsc_ssh_user (ubuntu), ako_version (2.1.4), ako_helm_url, ako_gateway_api_version (v1.2.0),
+#   AKO uses), dns_domain, lsc_private_key, lsc_ssh_user (ubuntu), ako_version (2.3.2), ako_helm_url (oci://avi.packages.broadcom.com/ako/helm-charts/ako), ako_chart_glob (/home/ubuntu/ako-*.tgz: the chart file from the bootstrap ISO, copied to ~/ako/ and used by the install command), ako_gateway_api_version (v1.2.0),
 #   ako_cluster_name (<site>-k8s).
 # Re-runnable: it only rewrites the two files. NOT TESTED on a real deployment (the templates are checked by rendering them).
 - hosts: localhost
   gather_facts: false
   vars:
     nodes: "{{ k8s_nodes | default([]) }}"
+    # The chart file (ako-<version>.tgz), when the bootstrap ISO brought one: copied to ~/ako/ on the control plane, and the install command
+    # in values.yaml uses it (no registry login needed for the chart). Several: the last by name. ako_chart_glob: default /home/ubuntu/ako-*.tgz
+    ako_chart_path: "{{ lookup('ansible.builtin.fileglob', ako_chart_glob | default('/home/ubuntu/ako-*.tgz'), wantlist=True) | sort | last | default('', true) }}"
+    ako_chart_local: "{{ ako_chart_path | basename }}"
   tasks:
     - name: Nothing to do for this site (no k8s_nodes)
       ansible.builtin.meta: end_play
@@ -75,6 +79,7 @@
         ansible_ssh_private_key_file: "{{ keyfile.path }}"
         ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
         ako_files_dir: "{{ filesdir.path }}"
+        ako_chart_path: "{{ ako_chart_path }}"
       no_log: true
 
     # The workers too (k8s_nodes[1:]): the busybox images are imported into their containerd (the lab Deployments use imagePullPolicy Never).
@@ -106,6 +111,13 @@
         dest: "/home/{{ ansible_user }}/ako/values.yaml"
         mode: "0600"
       no_log: true
+
+    - name: AKO chart from the bootstrap ISO (when there is one)
+      ansible.builtin.copy:
+        src: "{{ ako_chart_path }}"
+        dest: "/home/{{ ansible_user }}/ako/{{ ako_chart_path | basename }}"
+        mode: "0644"
+      when: ako_chart_path | length > 0
 
     - name: Directory for the lab resources
       ansible.builtin.file:

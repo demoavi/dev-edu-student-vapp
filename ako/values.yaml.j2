@@ -3,9 +3,12 @@
 #
 # Install by hand, on {{ k8s_nodes[0].name }} (helm needed):
 #   kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/{{ ako_gateway_api_version | default('v1.2.0') }}/standard-install.yaml
-#   helm install ako {{ ako_helm_url | default('oci://projects.packages.broadcom.com/ako/helm-charts/ako') }} --version {{ ako_version | default('2.1.4') }} \
+#   helm install ako {{ ('~/ako/' ~ ako_chart_local) if ako_chart_local | default('', true) else (ako_helm_url | default('oci://avi.packages.broadcom.com/ako/helm-charts/ako') ~ ' --version ' ~ (ako_version | default('2.3.2'))) }} \
 #     -f ~/ako/values.yaml --namespace avi-system --create-namespace --wait --timeout 10m
 #   kubectl -n avi-system wait --for=condition=Ready pod/ako-0 --timeout=300s
+# The chart is {{ 'the file copied from the bootstrap ISO (it contains the ako-crd-operator subchart)' if ako_chart_local | default('', true) else 'pulled from the registry (the avi.packages.broadcom.com host needs a login)' }}. No image repository is set below on
+# purpose: each chart version brings its own (2.3.2: avi.packages.broadcom.com/ako/ako, ako-gateway-api, ako-crd-operator, tag = chart
+# version, imagePullPolicy IfNotPresent), so images preloaded in containerd (docker save archives on the ISO, imported by k8s.sh) are used.
 # Then try the resources in ~/lab/ (kubectl apply -f ~/lab/<file>).
 
 featureGates:
@@ -13,13 +16,6 @@ featureGates:
   EnablePrometheus: false
 
 replicaCount: 1
-image:
-  repository: projects.packages.broadcom.com/ako/ako
-  pullPolicy: IfNotPresent
-GatewayAPI:
-  image:
-    repository: projects.packages.broadcom.com/ako/ako-gateway-api
-    pullPolicy: IfNotPresent
 
 AKOSettings:
   primaryInstance: true
@@ -55,7 +51,3 @@ avicredentials:
 
 ako-crd-operator:
   enabled: true
-  controllerManager:
-    container:
-      image:
-        repository: projects.packages.broadcom.com/ako/ako-crd-operator
